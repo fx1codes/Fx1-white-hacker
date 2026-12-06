@@ -216,5 +216,35 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Node.js / Next.js
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.fx1-data/
+*.sqlite3
+
 # Streamlit
 .streamlit/secrets.toml
+
+# Local environment and Neon credentials
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.test
+.neon
+.neon/
+.vercel/
+
+# FX1 local reports and generated files
+reports/
+__pycache__/
+*.py[cod]
+*.bak
+*.backup
+*.pre-*.bak
+.env
+.env.*
+!.env.example
