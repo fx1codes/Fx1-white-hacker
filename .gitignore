@@ -14,7 +14,21 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+# Ignore library contents except the required FX1 source files
+lib/*
+!lib/ai/
+!lib/osint-catalog.ts
+lib/ai/*
+!lib/ai/router.ts
+!lib/ai/model-registry.ts
+!lib/ai/context.ts
+!lib/ai/permissions.ts
+!lib/ai/providers/
+lib/ai/providers/*
+!lib/ai/providers/anthropic.ts
+!lib/ai/providers/gemini.ts
+!lib/ai/providers/ollama.ts
+!lib/ai/providers/openai.ts
 lib64/
 parts/
 sdist/
