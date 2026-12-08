@@ -48,6 +48,12 @@ Learning authorized information gathering, domain intelligence, and asset discov
 
 Studying OWASP security principles, SQL injection, XSS, CSRF, authentication, and secure coding.
 
+## Stage 5: assessment workspace
+
+The initial assessment workspace supports administrator-only registration of public DNS hostnames, an explicit ownership/authorization declaration, browser-local asset inventory, a preparation checklist, and a browser-local activity trail. It does not send network probes, execute vulnerability checks, or claim to verify the authorization declaration. Browser-local records are not synchronized, durable server records, or tamper-resistant audit evidence. Central persistence and a separately reviewed, scope-enforcing assessment runner remain future work.
+
+## Current implementation status
+
 4. Python Security Tools
 
 Developing custom scripts for network diagnostics, security automation, and vulnerability assessment.

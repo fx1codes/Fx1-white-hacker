@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react"
 import Image from "next/image"
+import { AssessmentWorkspace } from "@/components/assessment-workspace"
 import {
   Activity,
   AlertTriangle,
@@ -47,6 +48,7 @@ const modules = [
 
 const navItems = [
   { label: "Command Center", icon: LayoutDashboard },
+  { label: "Assessment Workspace", icon: ScanSearch },
   { label: "Security Modules", icon: ScanSearch },
   { label: "Findings & Evidence", icon: Shield },
   { label: "Reports", icon: FileText },
@@ -194,7 +196,9 @@ export function Workstation() {
           </header>
 
           <div className="mx-auto max-w-[1600px] p-5 lg:p-9">
-            {activeNav === "Email Security" ? (
+            {activeNav === "Assessment Workspace" ? (
+              <AssessmentWorkspace />
+            ) : activeNav === "Email Security" ? (
               <EmailSecurity />
             ) : activeNav === "AI Analyst" ? (
               <AICommandCenter />
