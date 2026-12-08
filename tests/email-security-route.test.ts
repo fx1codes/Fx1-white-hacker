@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { NextRequest } from "next/server"
+import { NextRequest } from "next/server.js"
 
-import { GET, POST } from "../app/api/email-security/[...path]/route"
+import { GET, POST } from "../app/api/email-security/[...path]/route.ts"
 
 type RouteContext = {
   params: Promise<{ path: string[] }>

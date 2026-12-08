@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import Image from "next/image"
 import {
   Activity,
   AlertTriangle,
@@ -16,7 +17,6 @@ import {
   Mail,
   Menu,
   Network,
-  Play,
   Radio,
   Radar,
   Search,
@@ -155,7 +155,7 @@ export function Workstation() {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="relative size-11 overflow-hidden rounded-xl border border-[#0504AA]/70 bg-[#0504AA] shadow-[0_0_24px_rgba(5,4,170,0.55)]">
-                <img src={logoUrl} alt="FX1 White Hacker logo" className="h-full w-full object-cover object-top" />
+                <Image src={logoUrl} alt="FX1 White Hacker logo" width={44} height={44} unoptimized className="h-full w-full object-cover object-top" />
               </div>
               <div>
                 <p className="text-sm font-semibold tracking-[0.22em] text-white">FX1</p>
