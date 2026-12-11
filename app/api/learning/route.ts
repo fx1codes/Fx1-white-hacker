@@ -1,0 +1,110 @@
+import { NextRequest, NextResponse } from "next/server.js"
+import { randomBytes, randomUUID } from "node:crypto"
+import { isAdminRequestAuthenticated } from "../../../lib/admin-session.ts"
+import { getFx1AccountId } from "../../../lib/fx1-account.ts"
+import { callShadowcoreLearning } from "../../../lib/shadowcore-client.ts"
+
+const noStore = { "Cache-Control": "no-store" }
+
+function sameOrigin(request: NextRequest): boolean {
+  const origin = request.headers.get("origin")
+  if (!origin) return request.headers.get("sec-fetch-site") === "same-origin"
+  try {
+    return new URL(origin).origin === request.nextUrl.origin
+  } catch {
+    return false
+  }
+}
+
+function deviceCredential() {
+  const deviceId = process.env.FX1_DEVICE_ID?.trim()
+  const deviceToken = process.env.FX1_DEVICE_TOKEN?.trim()
+  return {
+    accountId: getFx1AccountId(),
+    deviceId: deviceId || "",
+    deviceToken: deviceToken || "",
+  }
+}
+
+async function parseBody(request: NextRequest): Promise<Record<string, unknown>> {
+  const raw = await request.text()
+  if (raw.length > 40_000) throw new Error("Learning request is too large.")
+  try {
+    const body = JSON.parse(raw) as unknown
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error()
+    return body as Record<string, unknown>
+  } catch {
+    throw new Error("Invalid learning request.")
+  }
+}
+
+function learningPayload(body: Record<string, unknown>) {
+  return { ...deviceCredential(), ...body }
+}
+
+export async function GET(request: NextRequest) {
+  if (!sameOrigin(request) || !isAdminRequestAuthenticated(request)) {
+    return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
+  }
+  if (!process.env.FX1_DEVICE_ID?.trim() || !process.env.FX1_DEVICE_TOKEN?.trim()) {
+    return NextResponse.json({ error: "This WHITE HACKER deployment is not registered as an FX1 device." }, { status: 503, headers: noStore })
+  }
+  const result = await callShadowcoreLearning("learning/read", learningPayload({}))
+  if (result.state === "not_configured") {
+    return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
+  }
+  if (result.state !== "response") {
+    return NextResponse.json({ error: result.state }, { status: result.state === "authentication_failed" ? 502 : 503, headers: noStore })
+  }
+  return NextResponse.json(result.payload, { status: result.status, headers: noStore })
+}
+
+export async function POST(request: NextRequest) {
+  if (!sameOrigin(request) || !isAdminRequestAuthenticated(request)) {
+    return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
+  }
+  let body: Record<string, unknown>
+  try {
+    body = await parseBody(request)
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : "Invalid request." }, { status: 400, headers: noStore })
+  }
+
+  const action = typeof body.action === "string" ? body.action : ""
+  let endpoint: Parameters<typeof callShadowcoreLearning>[0] | null = null
+  let payload: Record<string, unknown> = learningPayload(body)
+
+  if (action === "register-device") {
+    endpoint = "learning/devices/register"
+  } else if (action === "revoke-device") {
+    endpoint = "learning/devices/revoke"
+  } else if (action === "lesson") {
+    endpoint = "learning/records/lesson"
+  } else if (action === "observation") {
+    endpoint = "learning/observations"
+  } else if (action === "feedback") {
+    endpoint = "learning/feedback"
+  } else if (action === "brain-query") {
+    endpoint = "brain/query"
+  } else {
+    return NextResponse.json({ error: "Unsupported learning action." }, { status: 400, headers: noStore })
+  }
+
+  if (action === "register-device" && !payload.deviceId) {
+    payload = { ...payload, deviceId: randomUUID() }
+  }
+  if (action === "register-device") {
+    payload = { ...payload, deviceToken: randomBytes(48).toString("base64url") }
+  }
+
+  const result = await callShadowcoreLearning(endpoint, payload)
+  if (result.state === "not_configured") {
+    return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
+  }
+  if (result.state !== "response") {
+    const status = result.state === "authentication_failed" ? 502
+      : result.state === "permission_denied" ? 403 : 503
+    return NextResponse.json({ error: result.state }, { status, headers: noStore })
+  }
+  return NextResponse.json(result.payload, { status: result.status, headers: noStore })
+}
