@@ -16,6 +16,34 @@ const REQUEST_ID = "bc53c284-0c07-47ea-860f-1dcc1b2eb6d7"
 const KEY_ID = "white-hacker-local-integration"
 const DEVICE_TOKEN = randomBytes(32).toString("base64url")
 const shadowcoreRequire = createRequire(new URL("../../shadow-core/package.json", import.meta.url))
+const importShadowcoreModule = (relativePath: string) =>
+  import(new URL(relativePath, import.meta.url).href)
+type IntegrationState = {
+  serviceIntegrations: Array<{ keys: Array<{ id: string; permissions: string[] }> }>
+  settings: { supervisorIntervalMs: number }
+}
+type ServiceAuthModule = {
+  provisionWhiteHackerKey(input: {
+    keyId: string
+    publicKeyPem: string
+    expiresAt: string
+    actor: unknown
+  }): { ok: boolean }
+  revokeWhiteHackerKey(keyId: string, actor: unknown): boolean
+}
+type StoreModule = {
+  loadState(): IntegrationState
+  updateState(update: (draft: IntegrationState) => void): void
+}
+type BrainRouteModule = {
+  registerWhiteHackerBrainRoute(app: unknown, options: {
+    runAccountTransaction: unknown
+    serviceAuthTimingObserver?: (phase: string, durationMs: number) => void
+    checkInternetConnectivity?: () => Promise<boolean>
+    queryBrain?: () => Promise<unknown>
+  }): void
+}
+type NeonStoreModule = { assertValidFx1AccountId(accountId: string): void }
 type ExpressRequest = IncomingMessage & { rawBody?: Buffer }
 type ExpressResponse = ServerResponse & { status(code: number): ExpressResponse; json(body: unknown): ExpressResponse }
 type ExpressHandler = (request: ExpressRequest, response: ExpressResponse, next: (error?: unknown) => void) => void
@@ -64,10 +92,10 @@ test("WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP", 
   try {
     // These imports capture FX1_DATA_DIR. The test storage adapter is passed only to the real
     // Brain route's persistence boundary; signature and device authentication remain production code.
-    const serviceAuth = await import("../../shadow-core/server/serviceAuth.ts")
-    const store = await import("../../shadow-core/server/store.ts")
-    const route = await import("../../shadow-core/server/whiteHackerBrainRoute.ts")
-    const neonStore = await import("../../shadow-core/server/neonStore.ts")
+    const serviceAuth = await importShadowcoreModule("../../shadow-core/server/serviceAuth.ts") as ServiceAuthModule
+    const store = await importShadowcoreModule("../../shadow-core/server/store.ts") as StoreModule
+    const route = await importShadowcoreModule("../../shadow-core/server/whiteHackerBrainRoute.ts") as BrainRouteModule
+    const neonStore = await importShadowcoreModule("../../shadow-core/server/neonStore.ts") as NeonStoreModule
     const express = shadowcoreRequire("express") as ExpressFactory
     const pair = generateKeyPairSync("ed25519")
     const privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString()
@@ -319,18 +347,25 @@ test("WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP", 
 
     await t.test("denies a valid key missing brain permission", async () => {
       const before = providerCalls
-      store.updateState((draft) => {
-        const key = draft.serviceIntegrations[0]?.keys.find((entry) => entry.id === KEY_ID)
-        if (key) key.permissions = ["service:verify"]
-      })
-      const denied = await elapsedCall()
-      assert.equal(denied.result.state, "permission_denied")
-      assert.equal(denied.httpStatus, 403)
-      assert.equal(providerCalls, before)
-      store.updateState((draft) => {
-        const key = draft.serviceIntegrations[0]?.keys.find((entry) => entry.id === KEY_ID)
-        if (key) key.permissions = [...draft.serviceIntegrations[0]!.permissions]
-      })
+      const originalPermissions = [...(
+        store.loadState().serviceIntegrations[0]?.keys.find((entry) => entry.id === KEY_ID)?.permissions ?? []
+      )]
+      assert.ok(originalPermissions.length > 0, "test key should start with configured permissions")
+      try {
+        store.updateState((draft) => {
+          const key = draft.serviceIntegrations[0]?.keys.find((entry) => entry.id === KEY_ID)
+          if (key) key.permissions = ["service:verify"]
+        })
+        const denied = await elapsedCall()
+        assert.equal(denied.result.state, "permission_denied")
+        assert.equal(denied.httpStatus, 403)
+        assert.equal(providerCalls, before)
+      } finally {
+        store.updateState((draft) => {
+          const key = draft.serviceIntegrations[0]?.keys.find((entry) => entry.id === KEY_ID)
+          if (key) key.permissions = originalPermissions
+        })
+      }
     })
 
     await t.test("rejects wrong account, device, and token using the real device authorization function", async () => {
