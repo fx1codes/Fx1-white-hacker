@@ -13,9 +13,9 @@ export type ModelDefinition = {
 export const MODEL_REGISTRY: Record<ProviderName, ModelDefinition[]> = {
   openai: [
     {
-      id: "gpt-4.1-mini",
+      id: "gpt-4o-mini",
       provider: "openai",
-      label: "GPT-4.1 Mini",
+      label: "GPT-4o Mini",
       local: false,
       contextWindow: 128000,
       capabilities: ["chat", "code", "analysis"],
@@ -33,9 +33,9 @@ export const MODEL_REGISTRY: Record<ProviderName, ModelDefinition[]> = {
   ],
   anthropic: [
     {
-      id: "claude-3-5-sonnet",
+      id: "claude-sonnet-5",
       provider: "anthropic",
-      label: "Claude 3.5 Sonnet",
+      label: "Claude Sonnet 5",
       local: false,
       contextWindow: 200000,
       capabilities: ["chat", "analysis", "code"],
@@ -44,9 +44,9 @@ export const MODEL_REGISTRY: Record<ProviderName, ModelDefinition[]> = {
   ],
   gemini: [
     {
-      id: "gemini-1.5-pro",
+      id: "gemini-3.8-flash",
       provider: "gemini",
-      label: "Gemini 1.5 Pro",
+      label: "Gemini 3.8 Flash",
       local: false,
       contextWindow: 1000000,
       capabilities: ["chat", "reasoning", "code"],
@@ -88,9 +88,15 @@ export function getModelDefinition(
   return MODEL_REGISTRY[provider].find((model) => model.id === modelId);
 }
 
-export function inferPreferredModel(localOnly: boolean): ModelDefinition {
+export function inferPreferredModel(
+  localOnly: boolean,
+  provider?: ProviderName,
+): ModelDefinition {
   if (localOnly) {
     return MODEL_REGISTRY.ollama[0];
+  }
+  if (provider) {
+    return MODEL_REGISTRY[provider][0];
   }
   return MODEL_REGISTRY.openai[0];
 }

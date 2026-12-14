@@ -1,15 +1,12 @@
-import { buildContextWindow, summarizeConversation, type ChatMessage } from "@/lib/ai/context";
+import { buildContextWindow, summarizeConversation, type ChatMessage } from "./context.ts";
 import {
   getModelDefinition,
   inferPreferredModel,
   type ModelDefinition,
   type ProviderName,
-} from "@/lib/ai/model-registry";
-import { evaluateRequestPermissions } from "@/lib/ai/permissions";
-import { buildAnthropicResponse, checkAnthropicHealth } from "@/lib/ai/providers/anthropic";
-import { buildGeminiResponse, checkGeminiHealth } from "@/lib/ai/providers/gemini";
-import { buildOllamaResponse, checkOllamaHealth } from "@/lib/ai/providers/ollama";
-import { buildOpenAIResponse, checkOpenAIHealth } from "@/lib/ai/providers/openai";
+} from "./model-registry.ts";
+import { evaluateRequestPermissions } from "./permissions.ts";
+import { checkOllamaHealth, type ProviderHealth } from "./providers/ollama.ts";
 
 export type RouterRequest = {
   messages: ChatMessage[];
@@ -17,6 +14,8 @@ export type RouterRequest = {
   model?: string;
   localOnly?: boolean;
   allowFallback?: boolean;
+  env?: Record<string, string | undefined>;
+  fetcher?: typeof fetch;
 };
 
 export type RouterResponse = {
@@ -33,37 +32,157 @@ export type RouterResponse = {
 };
 
 function normalizeProvider(provider: ProviderName | "auto" | undefined, localOnly: boolean): ProviderName {
+  if (localOnly) return "ollama";
   if (provider && provider !== "auto") return provider;
-  return localOnly ? "ollama" : "openai";
+  return "openai";
 }
 
-async function healthCheck(provider: ProviderName) {
+async function healthCheck(provider: ProviderName, env: Record<string, string | undefined> = process.env): Promise<ProviderHealth> {
   switch (provider) {
     case "openai":
-      return checkOpenAIHealth();
+      return env.OPENAI_API_KEY?.trim()
+        ? { provider, available: true, status: "ready" as const }
+        : { provider, available: false, status: "missing_key" as const, reason: "OpenAI credentials are not configured." };
     case "anthropic":
-      return checkAnthropicHealth();
+      return env.ANTHROPIC_API_KEY?.trim()
+        ? { provider, available: true, status: "ready" as const }
+        : { provider, available: false, status: "missing_key" as const, reason: "Anthropic credentials are not configured." };
     case "gemini":
-      return checkGeminiHealth();
+      return env.GEMINI_API_KEY?.trim()
+        ? { provider, available: true, status: "ready" as const }
+        : { provider, available: false, status: "missing_key" as const, reason: "Gemini credentials are not configured." };
     case "ollama":
-      return checkOllamaHealth();
+      return checkOllamaHealth(env);
     default:
       return { provider, available: true, status: "ready" };
   }
 }
 
-function providerResponse(prompt: string, provider: ProviderName): string {
+async function providerResponse(
+  prompt: string,
+  provider: ProviderName,
+  model: string,
+  env: Record<string, string | undefined>,
+  fetcher: typeof fetch,
+  context = "",
+): Promise<string> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  const contextualPrompt = context
+    ? `Conversation context:\n${context}\n\nCurrent request:\n${prompt}`
+    : prompt;
+  try {
   switch (provider) {
     case "openai":
-      return buildOpenAIResponse(prompt);
+      if (!env.OPENAI_API_KEY?.trim()) throw new Error("OpenAI credentials are not configured.");
+      const openAiResponse = await fetcher("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "system", content: "Provide cautious, evidence-based defensive security guidance." }, { role: "user", content: contextualPrompt }],
+          max_tokens: 700,
+        }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!openAiResponse.ok) throw new Error("OpenAI request failed.");
+      const openAiPayload = await openAiResponse.json() as { choices?: Array<{ message?: { content?: string } }> };
+      const openAiText = openAiPayload.choices?.[0]?.message?.content?.trim();
+      if (!openAiText) throw new Error("OpenAI returned no usable response.");
+      return openAiText;
     case "anthropic":
-      return buildAnthropicResponse(prompt);
+      if (!env.ANTHROPIC_API_KEY?.trim()) throw new Error("Anthropic credentials are not configured.");
+      const anthropicResponse = await fetcher("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "x-api-key": env.ANTHROPIC_API_KEY,
+          "anthropic-version": "2023-06-01",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 700,
+          system: context
+            ? `Provide cautious, evidence-based defensive security guidance.\n\nConversation context:\n${context}`
+            : "Provide cautious, evidence-based defensive security guidance.",
+          messages: [{ role: "user", content: prompt }],
+        }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!anthropicResponse.ok) throw new Error("Anthropic request failed.");
+      const anthropicPayload = await anthropicResponse.json() as { content?: Array<{ type?: string; text?: string }> };
+      const anthropicText = anthropicPayload.content?.find((part) => part.type === "text")?.text?.trim();
+      if (!anthropicText) throw new Error("Anthropic returned no usable response.");
+      return anthropicText;
     case "gemini":
-      return buildGeminiResponse(prompt);
+      if (!env.GEMINI_API_KEY?.trim()) throw new Error("Gemini credentials are not configured.");
+      const geminiResponse = await fetcher(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: context
+              ? `Provide cautious, evidence-based defensive security guidance.\n\nConversation context:\n${context}`
+              : "Provide cautious, evidence-based defensive security guidance." }] },
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: { maxOutputTokens: 700 },
+          }),
+          cache: "no-store",
+          signal: controller.signal,
+        },
+      );
+      if (!geminiResponse.ok) throw new Error("Gemini request failed.");
+      const geminiPayload = await geminiResponse.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+      const geminiText = geminiPayload.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim();
+      if (!geminiText) throw new Error("Gemini returned no usable response.");
+      return geminiText;
     case "ollama":
-      return buildOllamaResponse(prompt);
+      let baseUrl: URL;
+      try {
+        baseUrl = new URL(env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434");
+      } catch {
+        throw new Error("Ollama base URL is invalid.");
+      }
+      if (baseUrl.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]", "::1"].includes(baseUrl.hostname) ||
+          baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
+        throw new Error("Ollama is restricted to loopback HTTP.");
+      }
+      const ollamaResponse = await fetcher(new URL("/api/chat", baseUrl), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          messages: [
+            { role: "system", content: context
+              ? `Provide cautious, evidence-based defensive security guidance.\n\nConversation context:\n${context}`
+              : "Provide cautious, evidence-based defensive security guidance." },
+            { role: "user", content: prompt },
+          ],
+        }),
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (!ollamaResponse.ok) throw new Error("Ollama request failed.");
+      const ollamaPayload = await ollamaResponse.json() as { message?: { content?: string } };
+      const ollamaText = ollamaPayload.message?.content?.trim();
+      if (!ollamaText) throw new Error("Ollama returned no usable response.");
+      return ollamaText;
     default:
-      return `Provider ${provider} responded with general defensive analysis guidance.`;
+      throw new Error(`Unsupported AI provider: ${provider}`);
+  }
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("The AI provider request timed out.");
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -73,18 +192,26 @@ export async function routeRequest(request: RouterRequest): Promise<RouterRespon
   const selectedProvider = normalizeProvider(request.provider, localOnly);
 
   const prompt = request.messages.at(-1)?.content ?? "Security operations overview";
-  const modelId = request.model ?? inferPreferredModel(localOnly).id;
-  const selectedModel = getModelDefinition(selectedProvider, modelId) ?? inferPreferredModel(localOnly);
+  const selectedModel = request.model
+    ? getModelDefinition(selectedProvider, request.model)
+    : inferPreferredModel(localOnly, selectedProvider);
+
+  if (!selectedModel) {
+    throw new Error(
+      `Model "${request.model}" is not available for provider "${selectedProvider}".`,
+    );
+  }
 
   const evaluation = evaluateRequestPermissions(prompt, selectedProvider, selectedModel.id, localOnly);
   if (!evaluation.allowed) {
     throw new Error(evaluation.reason);
   }
 
-  const providerHealth = await healthCheck(selectedProvider);
+  const env = request.env ?? process.env;
+  const providerHealth = await healthCheck(selectedProvider, env);
   if (!providerHealth.available && !allowFallback) {
     throw new Error(
-      `Selected model ${selectedProvider}/${selectedModel.id} is unavailable and no fallback is allowed.`,
+      providerHealth.reason ?? `Selected model ${selectedProvider}/${selectedModel.id} is unavailable and no fallback is allowed.`,
     );
   }
 
@@ -97,7 +224,14 @@ export async function routeRequest(request: RouterRequest): Promise<RouterRespon
   }
 
   const context = buildContextWindow(request.messages);
-  const content = providerResponse(prompt, finalProvider);
+  const content = await providerResponse(
+    prompt,
+    finalProvider,
+    finalModel.id,
+    request.env ?? process.env,
+    request.fetcher ?? fetch,
+    request.messages.length > 1 ? context : "",
+  );
   const usage = {
     inputTokens: Math.max(260, Math.round(prompt.length / 4)),
     outputTokens: Math.max(180, Math.round(content.length / 5)),
@@ -142,9 +276,9 @@ export function listSupportedModels(): Record<ProviderName, ModelDefinition[]> {
     ],
     anthropic: [
       {
-        id: "claude-3-5-sonnet",
+        id: "claude-sonnet-5-5",
         provider: "anthropic",
-        label: "Claude 3.5 Sonnet",
+        label: "Claude Sonnet 5.5",
         local: false,
         contextWindow: 200000,
         capabilities: ["chat", "analysis", "code"],
@@ -153,9 +287,9 @@ export function listSupportedModels(): Record<ProviderName, ModelDefinition[]> {
     ],
     gemini: [
       {
-        id: "gemini-1.5-pro",
+        id: "gemini-4-hydrogen",
         provider: "gemini",
-        label: "Gemini 1.5 Pro",
+        label: "Gemini 4 Hydrogen",
         local: false,
         contextWindow: 1000000,
         capabilities: ["chat", "reasoning", "code"],

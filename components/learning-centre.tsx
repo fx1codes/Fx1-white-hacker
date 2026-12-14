@@ -30,21 +30,45 @@ export function LearningCentre() {
   const [sourceName, setSourceName] = useState("")
   const [content, setContent] = useState("")
   const [confidence, setConfidence] = useState("0.8")
-  const [enrollment, setEnrollment] = useState<{ deviceId: string; deviceToken: string } | null>(null)
+  const [enrollmentNotice, setEnrollmentNotice] = useState("")
+  const [observation, setObservation] = useState("")
+  const [feedbackCategory, setFeedbackCategory] = useState<"helpful" | "incorrect" | "incomplete">("incorrect")
+  const [feedbackNote, setFeedbackNote] = useState("")
+  const [correctionTitle, setCorrectionTitle] = useState("")
+  const [correctionContent, setCorrectionContent] = useState("")
+  const [supersedesId, setSupersedesId] = useState("")
+  const [brainPrompt, setBrainPrompt] = useState("")
+  const [brainAnswer, setBrainAnswer] = useState("")
 
   async function load() {
-    setError("")
     try {
-      const response = await fetch("/api/learning", { cache: "no-store" })
-      const result = await response.json()
-      if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Unable to load learning data.")
+      const result = await fetchSnapshot()
+      setError("")
       setSnapshot(result)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to load learning data.")
     }
   }
 
-  useEffect(() => { void load() }, [])
+  async function fetchSnapshot(): Promise<Snapshot> {
+    const response = await fetch("/api/learning", { cache: "no-store" })
+    const result = await response.json()
+    if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Unable to load learning data.")
+    return result
+  }
+
+  useEffect(() => {
+    let active = true
+    void fetchSnapshot().then((result) => {
+      if (!active) return
+      setError("")
+      setSnapshot(result)
+    }).catch((caught: unknown) => {
+      if (!active) return
+      setError(caught instanceof Error ? caught.message : "Unable to load learning data.")
+    })
+    return () => { active = false }
+  }, [])
 
   async function postAction(body: Record<string, unknown>) {
     setBusy(true)
@@ -127,9 +151,13 @@ export function LearningCentre() {
   }
 
   async function registerDevice() {
+    if (!window.confirm("Register this browser as an FX1 device? Its one-time credential will be copied to the clipboard. Continue only on a trusted owner device.")) return
     try {
       const result = await postAction({ action: "register-device", label: "WHITE HACKER owner device" })
-      if (result.deviceId && result.deviceToken) setEnrollment({ deviceId: result.deviceId, deviceToken: result.deviceToken })
+      if (typeof result.deviceId === "string" && typeof result.deviceToken === "string") {
+        await navigator.clipboard.writeText(`FX1_DEVICE_ID=${result.deviceId}\nFX1_DEVICE_TOKEN=${result.deviceToken}`)
+        setEnrollmentNotice("One-time device credential copied. Install it directly into the deployment secret manager now; it is not retained in page state. If clipboard copy failed, revoke this device and enroll it again.")
+      }
       await load()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Device registration failed.")
@@ -145,13 +173,70 @@ export function LearningCentre() {
     }
   }
 
+  async function submitObservation(event: FormEvent) {
+    event.preventDefault()
+    try {
+      await postAction({
+        action: "observation",
+        title: "Owner-provided observation",
+        sourceName: "Manual owner observation",
+        content: observation,
+        confidence: Number(confidence),
+      })
+      setObservation("")
+      await load()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to submit observation.")
+    }
+  }
+
+  async function submitFeedback(event: FormEvent) {
+    event.preventDefault()
+    try {
+      await postAction({
+        action: "feedback",
+        category: feedbackCategory,
+        note: feedbackNote,
+        ...(correctionContent.trim() ? {
+          correction: {
+            title: correctionTitle,
+            content: correctionContent,
+            sourceName: "Owner correction",
+            confidence: Number(confidence),
+            ...(supersedesId ? { supersedesId } : {}),
+          },
+        } : {}),
+      })
+      setFeedbackNote("")
+      setCorrectionTitle("")
+      setCorrectionContent("")
+      setSupersedesId("")
+      await load()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to submit feedback.")
+    }
+  }
+
+  async function submitBrainQuery(event: FormEvent) {
+    event.preventDefault()
+    try {
+      const result = await postAction({ action: "brain-query", prompt: brainPrompt })
+      const message = result.message
+      if (message && typeof message.content === "string") setBrainAnswer(message.content)
+      setBrainPrompt("")
+      await load()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Brain query failed.")
+    }
+  }
+
   return (
     <section className="space-y-6">
       <header className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
         <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-cyan-300">MIND · Controlled learning</p>
         <h2 className="mt-2 text-xl font-semibold text-white">Training Centre</h2>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">
-          Lessons and observations remain proposed until owner approval. Approved knowledge is provenance-bound and versioned.
+          Lessons and manual owner observations remain proposed until approval. Approved knowledge is provenance-bound and versioned. No background camera, microphone, or environmental collection is connected to learning.
         </p>
       </header>
 
@@ -190,6 +275,56 @@ export function LearningCentre() {
         </div>
       </form>
 
+      <form onSubmit={submitObservation} className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
+        <h3 className="text-sm font-semibold text-white">Record an authorized observation</h3>
+        <p className="mt-1 text-xs leading-5 text-slate-500">Manual text only. Sensor observations are not collected by this workflow.</p>
+        <textarea required maxLength={32000} value={observation} onChange={(event) => setObservation(event.target.value)} rows={4} className="mt-4 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+        <button type="submit" disabled={busy} className="mt-3 min-h-10 rounded-xl border border-cyan-300/30 px-4 text-xs text-cyan-200 disabled:opacity-50">Submit observation for review</button>
+      </form>
+
+      <form onSubmit={submitFeedback} className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
+        <h3 className="text-sm font-semibold text-white">Feedback and corrections</h3>
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          <label className="text-xs text-slate-400">Evaluation
+            <select value={feedbackCategory} onChange={(event) => setFeedbackCategory(event.target.value as typeof feedbackCategory)} className="mt-2 w-full rounded-xl border border-white/10 bg-[#0a1320] px-3 py-3 text-sm text-white">
+              <option value="incorrect">Incorrect</option>
+              <option value="incomplete">Incomplete</option>
+              <option value="helpful">Helpful</option>
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">Revise approved knowledge (optional)
+            <select value={supersedesId} onChange={(event) => setSupersedesId(event.target.value)} disabled={feedbackCategory === "helpful"} className="mt-2 w-full rounded-xl border border-white/10 bg-[#0a1320] px-3 py-3 text-sm text-white">
+              <option value="">New correction</option>
+              {snapshot?.records.filter((record) => record.status === "approved").map((record) => <option key={record.recordId} value={record.recordId}>{record.title} · v{record.version}</option>)}
+            </select>
+          </label>
+        </div>
+        <label className="mt-4 block text-xs text-slate-400">Feedback note
+          <textarea required maxLength={4000} value={feedbackNote} onChange={(event) => setFeedbackNote(event.target.value)} rows={3} className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+        </label>
+        {feedbackCategory !== "helpful" && (
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            <label className="text-xs text-slate-400">Correction title
+              <input value={correctionTitle} maxLength={160} onChange={(event) => setCorrectionTitle(event.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+            </label>
+            <label className="text-xs text-slate-400">Corrected knowledge (optional)
+              <textarea value={correctionContent} maxLength={32000} onChange={(event) => setCorrectionContent(event.target.value)} rows={3} className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+            </label>
+          </div>
+        )}
+        <button type="submit" disabled={busy} className="mt-4 min-h-10 rounded-xl border border-cyan-300/30 px-4 text-xs text-cyan-200 disabled:opacity-50">Save feedback</button>
+      </form>
+
+      <form onSubmit={submitBrainQuery} className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
+        <h3 className="text-sm font-semibold text-white">Ask FX1 Brain</h3>
+        <p className="mt-1 text-xs leading-5 text-slate-500">Brain retrieves owner-approved notes only. Provider status comes from SHADOWCORE.</p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+          <input required maxLength={12000} value={brainPrompt} onChange={(event) => setBrainPrompt(event.target.value)} placeholder="Ask a question to test what FX1 remembers" className="min-h-11 flex-1 rounded-xl border border-white/10 bg-black/20 px-3 text-sm text-white" />
+          <button type="submit" disabled={busy} className="min-h-11 rounded-xl bg-cyan-300 px-4 text-sm font-semibold text-slate-950 disabled:opacity-50">Ask Brain</button>
+        </div>
+        {brainAnswer && <p className="mt-4 whitespace-pre-wrap rounded-xl border border-white/[0.07] p-4 text-sm leading-6 text-slate-200">{brainAnswer}</p>}
+      </form>
+
       <section className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-white">Knowledge review</h3>
@@ -222,11 +357,7 @@ export function LearningCentre() {
         <article className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
           <h3 className="text-sm font-semibold text-white">Registered devices</h3>
           <button type="button" onClick={() => void registerDevice()} disabled={busy} className="mt-3 rounded-lg border border-cyan-300/30 px-3 py-2 text-xs text-cyan-200">Register another device</button>
-          {enrollment && (
-            <p className="mt-3 break-all rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-[10px] text-amber-100">
-              Configure this deployment securely: FX1_DEVICE_ID={enrollment.deviceId}; FX1_DEVICE_TOKEN={enrollment.deviceToken}
-            </p>
-          )}
+          {enrollmentNotice && <p role="status" className="mt-3 rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-[10px] text-amber-100">{enrollmentNotice}</p>}
           <div className="mt-4 space-y-2">
             {snapshot?.devices.map((device) => (
               <div key={device.deviceId} className="flex items-center justify-between gap-3 rounded-xl border border-white/10 px-3 py-3">

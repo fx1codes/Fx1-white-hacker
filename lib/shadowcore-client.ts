@@ -35,6 +35,7 @@ type ClientOptions = {
   now?: () => number
   nonceFactory?: () => string
   timeoutMs?: number
+  onTiming?: (phase: "signature_generation", durationMs: number) => void
 }
 
 type ClientConfiguration = {
@@ -43,11 +44,21 @@ type ClientConfiguration = {
   privateKey: KeyObject
 }
 
-type EndpointResult =
+export type ShadowcoreEndpointResult =
+  | { state: "not_configured" }
+  | { state: "configuration_error" }
   | { state: "authentication_failed" }
   | { state: "permission_denied" }
-  | { state: "service_unavailable" }
+  | { state: "invalid_request"; status: 400 }
+  | { state: "endpoint_not_found"; status: 404 }
+  | { state: "rate_limited"; status: 429 }
+  | { state: "request_rejected"; status: number }
+  | { state: "upstream_error"; status: number }
+  | { state: "service_unavailable"; reason: "network_failure" | "timeout" | "http_503" }
+  | { state: "protocol_error"; reason: "invalid_success_json" }
   | { state: "response"; payload: unknown; status: number }
+
+type EndpointResponse = ShadowcoreEndpointResult
 
 export type LearningEndpoint =
   | "learning/status"
@@ -137,6 +148,7 @@ function createRequestHeaders(
   timestamp: string,
   nonce: string,
   rawBody: Uint8Array,
+  onTiming?: ClientOptions["onTiming"],
 ): Record<string, string> | null {
   if (!/^\d{10}$/.test(timestamp) || !NONCE_PATTERN.test(nonce)) return null
 
@@ -150,6 +162,14 @@ function createRequestHeaders(
     rawBody,
   })
 
+  const signingStartedAt = performance.now()
+  const signature = sign(null, canonicalPayload, config.privateKey).toString("base64url")
+  try {
+    onTiming?.("signature_generation", performance.now() - signingStartedAt)
+  } catch {
+    // Optional diagnostics cannot affect request signing.
+  }
+
   return {
     Accept: "application/json",
     ...(rawBody.byteLength ? { "Content-Type": "application/json" } : {}),
@@ -157,26 +177,35 @@ function createRequestHeaders(
     "X-FX1-Key-ID": config.keyId,
     "X-FX1-Timestamp": timestamp,
     "X-FX1-Nonce": nonce,
-    "X-FX1-Signature": sign(null, canonicalPayload, config.privateKey).toString("base64url"),
+    "X-FX1-Signature": signature,
   }
 }
 
 async function requestEndpoint(
   config: ClientConfiguration,
   path: string,
-  options: Required<Pick<ClientOptions, "fetcher" | "now" | "nonceFactory" | "timeoutMs">>,
+  options: Required<Pick<ClientOptions, "fetcher" | "now" | "nonceFactory" | "timeoutMs">> & Pick<ClientOptions, "onTiming">,
   method = "GET",
   payload?: Record<string, unknown>,
-): Promise<EndpointResult> {
+): Promise<EndpointResponse> {
+  let body: string | undefined
+  let headers: Record<string, string> | null
+  let target: URL
   try {
     const timestamp = Math.floor(options.now() / 1000).toString()
     const nonce = options.nonceFactory()
-    const body = payload === undefined ? undefined : JSON.stringify(payload)
+    body = payload === undefined ? undefined : JSON.stringify(payload)
     const rawBody = Buffer.from(body ?? "", "utf8")
-    const headers = createRequestHeaders(config, method, path, timestamp, nonce, rawBody)
-    if (!headers) return { state: "service_unavailable" }
+    headers = createRequestHeaders(config, method, path, timestamp, nonce, rawBody, options.onTiming)
+    target = new URL(path, config.origin)
+  } catch {
+    return { state: "configuration_error" }
+  }
+  if (!headers) return { state: "configuration_error" }
 
-    const response = await options.fetcher(new URL(path, config.origin), {
+  let response: Response
+  try {
+    response = await options.fetcher(target, {
       method,
       headers,
       ...(body === undefined ? {} : { body }),
@@ -185,17 +214,44 @@ async function requestEndpoint(
       redirect: "error",
       signal: AbortSignal.timeout(options.timeoutMs),
     })
-    if (response.status === 401) {
-      return { state: "authentication_failed" }
-    }
-    if (response.status === 403) return { state: "permission_denied" }
-    if (!response.ok) return { state: "service_unavailable" }
+  } catch (error) {
+    // Keep the established three-second deadline. A rejected fetch is a
+    // transport availability problem; distinguish timeout for callers/logging.
+    const timedOut = error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+    return { state: "service_unavailable", reason: timedOut ? "timeout" : "network_failure" }
+  }
 
+  if (response.status === 400) return { state: "invalid_request", status: 400 }
+  if (response.status === 401) return { state: "authentication_failed" }
+  if (response.status === 403) return { state: "permission_denied" }
+  if (response.status === 404) return { state: "endpoint_not_found", status: 404 }
+  if (response.status === 408 || response.status === 504) {
+    return { state: "service_unavailable", reason: "timeout" }
+  }
+  if (response.status === 429) return { state: "rate_limited", status: 429 }
+  if (response.status === 503) return { state: "service_unavailable", reason: "http_503" }
+  if (response.status >= 500) return { state: "upstream_error", status: response.status }
+  if (!response.ok) return { state: "request_rejected", status: response.status }
+
+  try {
     const responsePayload: unknown = await response.json()
     return { state: "response", payload: responsePayload, status: response.status }
   } catch {
-    return { state: "service_unavailable" }
+    return { state: "protocol_error", reason: "invalid_success_json" }
   }
+}
+
+function hasAnyServiceConfiguration(env: ClientEnvironment): boolean {
+  return Boolean(
+    env.SHADOWCORE_ORIGIN?.trim() ||
+    env.SHADOWCORE_SERVICE_KEY_ID?.trim() ||
+    env.SHADOWCORE_SERVICE_PRIVATE_KEY?.trim(),
+  )
+}
+
+export function isShadowcoreFallbackAllowed(result: ShadowcoreEndpointResult): boolean {
+  return result.state === "not_configured" || result.state === "service_unavailable"
 }
 
 function isVerificationResponse(payload: unknown, keyId: string): boolean {
@@ -203,7 +259,7 @@ function isVerificationResponse(payload: unknown, keyId: string): boolean {
     return false
   }
   const permissions = payload.permissions
-  if (!Array.isArray(permissions) || permissions.length !== REQUIRED_PERMISSIONS.length) return false
+  if (!Array.isArray(permissions)) return false
   return REQUIRED_PERMISSIONS.every((permission) => permissions.includes(permission))
 }
 
@@ -225,13 +281,14 @@ export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promis
     now: options.now ?? Date.now,
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: options.onTiming,
   }
 
   const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions)
   if (verification.state !== "response") {
-    return verification.state === "permission_denied"
+    return verification.state === "permission_denied" || verification.state === "authentication_failed"
       ? { state: "authentication_failed" }
-      : verification
+      : { state: "service_unavailable" }
   }
   if (!isVerificationResponse(verification.payload, config.keyId)) {
     return { state: "service_unavailable" }
@@ -239,9 +296,9 @@ export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promis
 
   const statusResponse = await requestEndpoint(config, STATUS_PATH, requestOptions)
   if (statusResponse.state !== "response") {
-    return statusResponse.state === "permission_denied"
+    return statusResponse.state === "permission_denied" || statusResponse.state === "authentication_failed"
       ? { state: "authentication_failed" }
-      : statusResponse
+      : { state: "service_unavailable" }
   }
 
   const checkedAt = getCheckedAt(statusResponse.payload)
@@ -259,14 +316,18 @@ export async function callShadowcoreLearning(
   endpoint: LearningEndpoint,
   payload?: Record<string, unknown>,
   options: ClientOptions = {},
-): Promise<EndpointResult | { state: "not_configured" }> {
-  const config = loadConfiguration(options.env ?? process.env)
-  if (!config) return { state: "not_configured" }
+): Promise<ShadowcoreEndpointResult> {
+  const env = options.env ?? process.env
+  const config = loadConfiguration(env)
+  if (!config) return hasAnyServiceConfiguration(env)
+    ? { state: "configuration_error" }
+    : { state: "not_configured" }
   const requestOptions = {
     fetcher: options.fetcher ?? globalThis.fetch,
     now: options.now ?? Date.now,
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: options.onTiming,
   }
   const path = LEARNING_PATHS[endpoint]
   const resolvedPath = endpoint === "learning/records/review" && typeof payload?.recordId === "string"

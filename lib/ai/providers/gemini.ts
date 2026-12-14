@@ -1,4 +1,4 @@
-import type { ModelDefinition, ProviderName } from "@/lib/ai/model-registry";
+import type { ModelDefinition, ProviderName } from "../model-registry.ts";
 
 export type ProviderHealth = {
   provider: ProviderName;
@@ -28,9 +28,9 @@ export async function checkGeminiHealth(): Promise<ProviderHealth> {
 export function getGeminiModels(): ModelDefinition[] {
   return [
     {
-      id: "gemini-1.5-pro",
+      id: "gemini-4-hydrogen",
       provider: "gemini",
-      label: "Gemini 1.5 Pro",
+      label: "Gemini 4 Hydrogen",
       local: false,
       contextWindow: 1000000,
       capabilities: ["chat", "reasoning", "code"],

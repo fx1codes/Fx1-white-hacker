@@ -1,0 +1,11 @@
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.test
+env.local
+.venv
+venv
+.git
+.vercel

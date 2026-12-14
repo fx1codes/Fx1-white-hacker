@@ -58,6 +58,37 @@ The initial assessment workspace supports administrator-only registration of pub
 
 Developing custom scripts for network diagnostics, security automation, and vulnerability assessment.
 
+## Local administrator sign-in
+
+The Next.js dashboard is protected by the administrator session cookie. For local use, configure these variables in the ignored `.env.local` file in the application root:
+
+- `FX1_ADMIN_EMAIL` (defaults to `fx1faucet@gmail.com` if unset)
+- `FX1_ADMIN_PASSWORD` (choose a password of at least 16 characters)
+- `FX1_SESSION_SECRET` (provide a random secret of at least 32 characters)
+
+Do not commit `.env.local` or share its contents. The checked-in `.env.example` is not loaded as application credentials. Missing or too-short password/signing-secret configuration makes login unavailable; the server does not create or replace credentials.
+
+Start the local frontend with `pnpm dev`, then open `http://localhost:3000/admin-login`. Production credentials must be configured in the hosting provider's server-side environment and have not been verified by this repository.
+
+## SHADOWCORE service and learning integration
+
+The optional server-side SHADOWCORE status route uses the existing B0.1 Ed25519 service identity. Configure these variables only in the WHITE HACKER server runtime (for local development, the ignored `.env.local` file):
+
+- `SHADOWCORE_ORIGIN`: the SHADOWCORE origin only, such as `https://shadowcore.example.internal`; do not include a path, query, or credentials.
+- `SHADOWCORE_SERVICE_KEY_ID`: the provisioned key ID (1-80 characters; ASCII letters, digits, `.`, `_`, and `-`, starting with a letter or digit).
+- `SHADOWCORE_SERVICE_PRIVATE_KEY`: the matching Ed25519 PKCS#8 private key in PEM format (`-----BEGIN PRIVATE KEY-----`); multiline PEM or escaped `\n` line breaks are accepted. Store it in the hosting environment's server-only secret facility; this project does not configure a secret manager.
+- `SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV`: set to `true` only with `NODE_ENV=development` and a loopback HTTP origin (`localhost`, `127.0.0.1`, or `::1`) on an isolated development machine. HTTPS is required in every other mode.
+
+Do not use `NEXT_PUBLIC_` variables for these credentials, put private-key material in source control, or send it to the browser. The service identity is fixed as `white-hacker`; its integration permissions are separate from the local Python engine token and WHITE HACKER administrator password/session. No real key is included here.
+
+The server-side `/api/shadowcore/status` route verifies the signed service identity and then requests the signed status endpoint. Its response does not include signatures or credentials. `verified` means the authenticated status endpoint returned a valid `available` response; it does not assert that every SHADOWCORE subsystem is healthy. A status timestamp older than 90 seconds is reported as `stale`. SHADOWCORE returns generic 401 responses for authentication, timestamp, key, and replay rejection, so the client reports `authentication_failed` without claiming to distinguish those causes. Provision a public key in SHADOWCORE through an authenticated human administrator; keep its corresponding private key only in the WHITE HACKER server runtime.
+
+The Training Centre uses same-origin authenticated WHITE HACKER routes and signed, replay-protected SHADOWCORE service endpoints. Set `FX1_DEVICE_ID` and `FX1_DEVICE_TOKEN` in the WHITE HACKER server runtime after enrolling each deployment as a device. Device tokens are shown only once at enrollment; store them in the hosting platform's secret facility. `FX1_ACCOUNT_ID` optionally pins one stable `fx1_<64 lowercase hex>` identifier across devices. Without it, WHITE HACKER hashes its configured administrator email; this is only a local pseudonymous key and is not proof of a verified account identity. An identity provider, account linking, and recovery flow are not implemented.
+
+Lessons, text materials, manual owner observations, and corrections are proposed and must be explicitly approved before Brain can retrieve them. Content is bounded plain text; uploaded files are not OCR-processed. Source name, content hash, confidence, version, feedback, and learning events are stored in the SHADOWCORE Neon schema. Manual observation entry does not activate cameras, microphones, or background sensing. Fine-tuning is not implemented; persistent memory and approved knowledge remain separate from model training. Configure Neon server-side in SHADOWCORE (`FX1_NEON_DATABASE_URL`, `FX1_NEON_PROJECT_ID`, `FX1_NEON_BRANCH_ID`); the service does not auto-run migrations. See SHADOWCORE `SECURITY.md` for the additive schema, migration command, and operational limits.
+
+For local development, WHITE HACKER and SHADOWCORE both default to port 3000; run Next.js on a separate port (for example 3001) and set `SHADOWCORE_ORIGIN` to the SHADOWCORE listener. SHADOWCORE development mode binds to all interfaces, so restrict its port with the host firewall or use an isolated development network. The local HTTP exception is only for loopback development.
+
 5. Linux Security
 
 Exploring permissions, processes, SSH, system administration, and security hardening.

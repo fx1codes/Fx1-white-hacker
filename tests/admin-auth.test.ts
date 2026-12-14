@@ -1,15 +1,59 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { authenticateAdmin, createAdminSession, verifyAdminSession } from "../lib/admin-session.ts"
+import { NextRequest } from "next/server.js"
+import "./support/auth-test-database.ts"
+import { POST as loginPost } from "../app/api/admin/login/route.ts"
+import { POST as logoutPost } from "../app/api/admin/logout/route.ts"
+import { authenticateAdmin, checkAdminLoginThrottle, clearAdminLoginThrottle, createAdminSession, hashAdminPassword, isAdminAuthConfigured, revokeAdminSession, verifyAdminSession } from "../lib/admin-session.ts"
 
 process.env.FX1_ADMIN_EMAIL = "fx1faucet@gmail.com"
-process.env.FX1_ADMIN_PASSWORD = "a-very-long-test-password"
+const testPassword = "a-very-long-test-password"
+process.env.FX1_ADMIN_PASSWORD_HASH = hashAdminPassword(testPassword)
+delete process.env.FX1_ADMIN_PASSWORD
 process.env.FX1_SESSION_SECRET = "test-session-secret-that-is-at-least-32-characters"
 
 test("only the configured admin email and password authenticate", () => {
-  assert.equal(authenticateAdmin("fx1faucet@gmail.com", "a-very-long-test-password"), true)
-  assert.equal(authenticateAdmin("someone@example.com", "a-very-long-test-password"), false)
+  assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), true)
+  assert.equal(authenticateAdmin("someone@example.com", testPassword), false)
   assert.equal(authenticateAdmin("fx1faucet@gmail.com", "wrong-password"), false)
+})
+
+test("scrypt verifiers use unique salts and legacy password configuration remains available during migration", () => {
+  const first = hashAdminPassword(testPassword)
+  const second = hashAdminPassword(testPassword)
+  assert.notEqual(first, second)
+  const savedHash = process.env.FX1_ADMIN_PASSWORD_HASH
+  try {
+    delete process.env.FX1_ADMIN_PASSWORD_HASH
+    process.env.FX1_ADMIN_PASSWORD = testPassword
+    assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), true)
+    process.env.FX1_ADMIN_PASSWORD_HASH = first
+    assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), true)
+  } finally {
+    process.env.FX1_ADMIN_PASSWORD_HASH = savedHash
+    delete process.env.FX1_ADMIN_PASSWORD
+  }
+})
+
+test("admin authentication requires a sufficiently long password, valid hash, auth store, and session secret", () => {
+  assert.equal(isAdminAuthConfigured(), true)
+  const passwordHash = process.env.FX1_ADMIN_PASSWORD_HASH
+  const secret = process.env.FX1_SESSION_SECRET
+  try {
+    process.env.FX1_ADMIN_PASSWORD_HASH = "short"
+    assert.equal(isAdminAuthConfigured(), false)
+    delete process.env.FX1_ADMIN_PASSWORD_HASH
+    process.env.FX1_ADMIN_PASSWORD = "short"
+    assert.equal(isAdminAuthConfigured(), false)
+    process.env.FX1_ADMIN_PASSWORD_HASH = passwordHash
+    delete process.env.FX1_ADMIN_PASSWORD
+    process.env.FX1_SESSION_SECRET = "short"
+    assert.equal(isAdminAuthConfigured(), false)
+  } finally {
+    process.env.FX1_ADMIN_PASSWORD_HASH = passwordHash
+    delete process.env.FX1_ADMIN_PASSWORD
+    process.env.FX1_SESSION_SECRET = secret
+  }
 })
 
 test("signed admin sessions validate and expire", () => {
@@ -17,6 +61,73 @@ test("signed admin sessions validate and expire", () => {
   const token = createAdminSession("fx1faucet@gmail.com", now)
   assert.equal(verifyAdminSession(token, now), true)
   assert.equal(verifyAdminSession(token, now + 13 * 60 * 60 * 1000), false)
+})
+
+test("server-side session revocation immediately invalidates an otherwise valid cookie", () => {
+  const token = createAdminSession("fx1faucet@gmail.com")
+  assert.equal(verifyAdminSession(token), true)
+  revokeAdminSession(token)
+  assert.equal(verifyAdminSession(token), false)
+})
+
+test("persistent login throttle allows five attempts, blocks the sixth, then resets", () => {
+  clearAdminLoginThrottle()
+  const now = 1_800_000_000_000
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal(checkAdminLoginThrottle(now), true)
+  assert.equal(checkAdminLoginThrottle(now), false)
+  assert.equal(checkAdminLoginThrottle(now + 61_000), true)
+  clearAdminLoginThrottle()
+})
+
+test("concurrent throttle requests are serialized by SQLite transactions", async () => {
+  clearAdminLoginThrottle()
+  const now = 1_800_000_061_000
+  const results = await Promise.all(Array.from({ length: 20 }, () => Promise.resolve(checkAdminLoginThrottle(now))))
+  assert.equal(results.filter(Boolean).length, 5)
+  clearAdminLoginThrottle()
+})
+
+test("spoofed forwarding headers cannot obtain separate login throttle buckets", async () => {
+  clearAdminLoginThrottle()
+  const origin = "https://fx1.example"
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const request = new NextRequest(`${origin}/api/admin/login`, {
+      method: "POST",
+      headers: {
+        origin,
+        "content-type": "application/json",
+        "x-forwarded-for": `198.51.100.${attempt}`,
+      },
+      body: JSON.stringify({ email: "fx1faucet@gmail.com", password: "incorrect-password" }),
+    })
+    assert.equal((await loginPost(request)).status, 401)
+  }
+  const spoofedRetry = new NextRequest(`${origin}/api/admin/login`, {
+    method: "POST",
+    headers: {
+      origin,
+      "content-type": "application/json",
+      "x-forwarded-for": "203.0.113.77",
+    },
+    body: JSON.stringify({ email: "fx1faucet@gmail.com", password: "incorrect-password" }),
+  })
+  assert.equal((await loginPost(spoofedRetry)).status, 429)
+  clearAdminLoginThrottle()
+})
+
+test("logout revokes the persisted session before expiring its cookie", async () => {
+  const token = createAdminSession("fx1faucet@gmail.com")
+  const request = new NextRequest("https://fx1.example/api/admin/logout", {
+    method: "POST",
+    headers: {
+      origin: "https://fx1.example",
+      cookie: `fx1_admin_session=${token}`,
+    },
+  })
+  const response = await logoutPost(request)
+  assert.equal(response.status, 200)
+  assert.equal(verifyAdminSession(token), false)
+  assert.match(response.headers.get("set-cookie") || "", /Max-Age=0/)
 })
 
 test("tampered and malformed sessions are rejected", () => {
