@@ -1,4 +1,4 @@
-import type { ModelDefinition, ProviderName } from "@/lib/ai/model-registry";
+import type { ModelDefinition, ProviderName } from "../model-registry.ts";
 
 export type ProviderHealth = {
   provider: ProviderName;
@@ -7,7 +7,7 @@ export type ProviderHealth = {
   reason?: string;
 };
 
-export async function checkOllamaHealth(): Promise<ProviderHealth> {
+export async function checkOllamaHealth(env: Record<string, string | undefined> = process.env): Promise<ProviderHealth> {
   try {
     if (typeof window !== "undefined") {
       return {
@@ -16,7 +16,20 @@ export async function checkOllamaHealth(): Promise<ProviderHealth> {
         status: "ready",
       };
     }
-
+    const baseUrl = new URL(env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434");
+    if (baseUrl.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]", "::1"].includes(baseUrl.hostname)) {
+      return {
+        provider: "ollama",
+        available: false,
+        status: "offline",
+        reason: "Ollama is restricted to loopback HTTP.",
+      };
+    }
+    const response = await fetch(new URL("/api/tags", baseUrl), {
+      cache: "no-store",
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!response.ok) throw new Error("Ollama health check failed.");
     return {
       provider: "ollama",
       available: true,

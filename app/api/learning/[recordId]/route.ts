@@ -10,7 +10,13 @@ export async function POST(
   context: RouteContext<"/api/learning/[recordId]">,
 ) {
   const origin = request.headers.get("origin")
-  if (!origin || new URL(origin).origin !== request.nextUrl.origin) {
+  let sameOrigin = false
+  try {
+    sameOrigin = Boolean(origin && new URL(origin).origin === request.nextUrl.origin)
+  } catch {
+    sameOrigin = false
+  }
+  if (!sameOrigin) {
     return NextResponse.json({ error: "Request origin rejected." }, { status: 403, headers: noStore })
   }
   if (!isAdminRequestAuthenticated(request)) {
@@ -46,8 +52,8 @@ export async function POST(
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
   }
   if (result.state !== "response") {
-    return NextResponse.json({ error: result.state }, { status: result.state === "authentication_failed" ? 502 : 503, headers: noStore })
+    const status = result.state === "permission_denied" ? 403 : result.state === "authentication_failed" ? 502 : 503
+    return NextResponse.json({ error: result.state }, { status, headers: noStore })
   }
-  void recordId
   return NextResponse.json(result.payload, { status: result.status, headers: noStore })
 }

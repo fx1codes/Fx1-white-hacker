@@ -1,4 +1,4 @@
-import type { ModelDefinition, ProviderName } from "@/lib/ai/model-registry";
+import type { ModelDefinition, ProviderName } from "../model-registry.ts";
 
 export type ProviderHealth = {
   provider: ProviderName;

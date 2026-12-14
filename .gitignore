@@ -18,6 +18,7 @@ eggs/
 lib/*
 !lib/ai/
 !lib/osint-catalog.ts
+!lib/crypto-lab.ts
 lib/ai/*
 !lib/ai/router.ts
 !lib/ai/model-registry.ts
@@ -262,3 +263,8 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+.vercel
+.env*
+
+env.local

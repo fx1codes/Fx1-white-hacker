@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Bot,
   Copy,
@@ -29,6 +29,15 @@ type Conversation = {
   name: string;
   messages: Message[];
 };
+
+type SpeechRecognitionResultLike = { 0: { transcript: string }; isFinal: boolean };
+type SpeechRecognitionLike = {
+  lang: string; interimResults: boolean; maxAlternatives: number;
+  onresult: ((event: { results: ArrayLike<SpeechRecognitionResultLike> }) => void) | null;
+  onerror: ((event?: { error?: string }) => void) | null; onend: (() => void) | null;
+  start(): void; stop(): void;
+};
+type SpeechWindow = Window & { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike };
 
 const initialConversations: Conversation[] = [
   {
@@ -102,11 +111,16 @@ export function AICommandCenter() {
   const [conversations, setConversations] = useState<Conversation[]>(initialConversations);
   const [selectedId, setSelectedId] = useState<string>(initialConversations[0].id);
   const [provider, setProvider] = useState<ProviderName>("openai");
-  const [model, setModel] = useState<string>("gpt-4.1-mini");
+  const [model, setModel] = useState<string>("gpt-4o-mini");
   const [mode, setMode] = useState<"cloud" | "local" | "auto">("auto");
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("Ready");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isSpeechPaused, setIsSpeechPaused] = useState(false);
+  const [isSpeechSpeaking, setIsSpeechSpeaking] = useState(false);
+  const [lastResponseText, setLastResponseText] = useState("");
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   const selectedConversation = useMemo(
     () => conversations.find((conversation) => conversation.id === selectedId) ?? conversations[0],
@@ -147,8 +161,8 @@ export function AICommandCenter() {
     );
   };
 
-  const handleSend = async () => {
-    const trimmed = input.trim();
+  const handleSend = async (messageText = input) => {
+    const trimmed = messageText.trim();
     if (!trimmed || isStreaming) {
       return;
     }
@@ -163,7 +177,7 @@ export function AICommandCenter() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: selectedConversation.messages.concat({ id: `${Date.now()}-pending`, role: "user", content: trimmed, timestamp: new Date().toISOString() }),
+          messages: [...selectedConversation.messages.map(({ role, content }) => ({ role, content })), { role: "user", content: trimmed }],
           provider: mode === "local" ? "ollama" : mode === "cloud" ? provider : "auto",
           model,
           localOnly: mode === "local",
@@ -183,6 +197,8 @@ export function AICommandCenter() {
       }
 
       addMessage("assistant", `${payload.content}\n\nProvider: ${payload.provider ?? provider}\nModel: ${payload.model ?? model}`);
+      setLastResponseText(payload.content);
+      speakResponse(payload.content);
       setStatus(`Response generated via ${payload.provider ?? provider}/${payload.model ?? model}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Request failed";
@@ -190,6 +206,70 @@ export function AICommandCenter() {
       setStatus("Error");
     } finally {
       setIsStreaming(false);
+    }
+  };
+
+  const startVoiceInput = () => {
+    const speechWindow = window as SpeechWindow;
+    const Recognition = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+    if (!Recognition) { setStatus("Voice input is unsupported in this browser; use text chat."); return; }
+    const recognition = new Recognition();
+    recognition.lang = navigator.language || "en-US";
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      const finalTranscript = Array.from(event.results).filter((item) => item.isFinal).map((item) => item[0].transcript).join(" ").slice(0, 4000);
+      if (finalTranscript) setInput(finalTranscript);
+      setStatus(finalTranscript ? "Transcript ready. Review and send it when ready." : "No speech recognized.");
+    };
+    recognition.onerror = (event) => {
+      const denied = event?.error === "not-allowed" || event?.error === "service-not-allowed";
+      setStatus(denied
+        ? "Microphone permission denied. Allow it in browser settings or use text chat."
+        : "Microphone transcription failed; use text chat.");
+    };
+    recognition.onend = () => { setIsRecording(false); recognitionRef.current = null; };
+    recognitionRef.current = recognition;
+    setIsRecording(true);
+    setStatus("Listening in browser. Recording indicator is active.");
+    try {
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setIsRecording(false);
+      setStatus("The browser could not start microphone transcription. Check permission or use text chat.");
+    }
+  };
+
+  const speakResponse = (text: string) => {
+    if (!("speechSynthesis" in window)) { setStatus("Speech output is unsupported in this browser."); return; }
+    window.speechSynthesis.cancel();
+    setIsSpeechPaused(false);
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.onstart = () => setIsSpeechSpeaking(true);
+    utterance.onend = () => { setIsSpeechSpeaking(false); setIsSpeechPaused(false); };
+    utterance.onerror = () => { setIsSpeechSpeaking(false); setIsSpeechPaused(false); };
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const stopVoice = () => {
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    setIsRecording(false);
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    setIsSpeechPaused(false);
+    setIsSpeechSpeaking(false);
+    setStatus("Voice input and playback stopped.");
+  };
+
+  const toggleSpeechPause = () => {
+    if (!("speechSynthesis" in window)) return;
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+      setIsSpeechPaused(false);
+    } else {
+      window.speechSynthesis.pause();
+      setIsSpeechPaused(true);
     }
   };
 
@@ -384,7 +464,7 @@ export function AICommandCenter() {
 
         <div className="mt-6 rounded-2xl border border-white/10 bg-[#071326] p-3">
           <div className="mb-3 flex items-center justify-between text-xs uppercase tracking-[0.2em] text-slate-400">
-            <span>{status}</span>
+            <span>{isRecording ? `● Recording — ${status}` : status}</span>
             <span className="inline-flex items-center gap-1 text-emerald-300">
               <ShieldCheck className="size-3.5" /> Safe workflow
             </span>
@@ -401,6 +481,14 @@ export function AICommandCenter() {
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-slate-400">Provider-aware routing • local-first fallback • explicit model checks</div>
             <div className="flex gap-2">
+              <button type="button" onClick={isRecording ? stopVoice : startVoiceInput} className={`rounded-xl border px-3 py-2 text-sm ${isRecording ? "border-red-400 text-red-300" : "border-white/10 text-slate-300"}`}>
+                {isRecording ? "Stop microphone" : "Speak"}
+              </button>
+              <button type="button" onClick={stopVoice} className="rounded-xl border border-white/10 px-3 py-2 text-sm text-slate-300">Stop audio</button>
+              {lastResponseText && <>
+                <button type="button" onClick={toggleSpeechPause} disabled={!isSpeechSpeaking} className="rounded-xl border border-white/10 px-3 py-2 text-sm text-slate-300 disabled:opacity-50">{isSpeechPaused ? "Resume speech" : "Pause speech"}</button>
+                <button type="button" onClick={() => speakResponse(lastResponseText)} className="rounded-xl border border-white/10 px-3 py-2 text-sm text-slate-300">Play last response</button>
+              </>}
               <button type="button" onClick={() => setInput("")} className="rounded-xl border border-white/10 px-3 py-2 text-sm text-slate-300 hover:bg-white/5">
                 Clear
               </button>

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { NextRequest } from "next/server.js"
+import "./support/auth-test-database.ts"
+import { createAdminSession } from "../lib/admin-session.ts"
 
 import { GET, POST } from "../app/api/email-security/[...path]/route.ts"
 
@@ -9,7 +11,14 @@ type RouteContext = {
 }
 
 const ORIGINAL_TOKEN = process.env.FX1_LOCAL_API_TOKEN
+const ORIGINAL_SESSION_SECRET = process.env.FX1_SESSION_SECRET
 const ORIGINAL_FETCH = global.fetch
+const TEST_SESSION_SECRET = "test-session-secret-that-is-at-least-32-characters"
+
+function adminCookie() {
+  process.env.FX1_SESSION_SECRET = TEST_SESSION_SECRET
+  return `fx1_admin_session=${createAdminSession("fx1faucet@gmail.com")}`
+}
 
 function createRequest(method: string, url: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers ?? {})
@@ -30,6 +39,11 @@ test.afterEach(() => {
   } else {
     process.env.FX1_LOCAL_API_TOKEN = ORIGINAL_TOKEN
   }
+  if (ORIGINAL_SESSION_SECRET === undefined) {
+    delete process.env.FX1_SESSION_SECRET
+  } else {
+    process.env.FX1_SESSION_SECRET = ORIGINAL_SESSION_SECRET
+  }
   global.fetch = ORIGINAL_FETCH
 })
 
@@ -42,6 +56,25 @@ test("GET /history rejects cross-origin requests", async () => {
 
   assert.equal(response.status, 403)
   assert.deepEqual(await response.json(), { detail: "Same-origin requests only." })
+})
+
+test("same-origin requests without an admin session are rejected", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  let fetchCalled = false
+  global.fetch = async () => {
+    fetchCalled = true
+    return new Response()
+  }
+
+  const request = createRequest("GET", "http://localhost:3000/api/email-security/history", {
+    headers: { origin: "http://localhost:3000" },
+  })
+
+  const response = await GET(request, routeContext(["history"]))
+
+  assert.equal(response.status, 401)
+  assert.equal(fetchCalled, false)
+  assert.equal(response.headers.get("cache-control"), "no-store")
 })
 
 test("GET /history forwards a valid same-origin request to the engine", async () => {
@@ -57,7 +90,10 @@ test("GET /history forwards a valid same-origin request to the engine", async ()
   }
 
   const request = createRequest("GET", "http://localhost:3000/api/email-security/history", {
-    headers: { origin: "http://localhost:3000" },
+    headers: {
+      origin: "http://localhost:3000",
+      cookie: adminCookie(),
+    },
   })
 
   const response = await GET(request, routeContext(["history"]))
@@ -78,6 +114,7 @@ test("POST rejects non-JSON request bodies", async () => {
     headers: {
       origin: "http://localhost:3000",
       "content-type": "text/plain",
+      cookie: adminCookie(),
     },
     body: "not-json",
   })
@@ -92,7 +129,10 @@ test("GET rejects unknown paths", async () => {
   process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
 
   const request = createRequest("GET", "http://localhost:3000/api/email-security/unknown", {
-    headers: { origin: "http://localhost:3000" },
+    headers: {
+      origin: "http://localhost:3000",
+      cookie: adminCookie(),
+    },
   })
 
   const response = await GET(request, routeContext(["unknown"]))

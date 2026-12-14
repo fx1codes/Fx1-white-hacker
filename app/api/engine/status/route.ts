@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server"
+import { NextRequest, NextResponse } from "next/server.js"
+import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
 
 const ENGINE_HEALTH_URL = "http://127.0.0.1:8765/api/v1/health"
 
@@ -19,6 +20,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       { detail: "Same-origin requests only." },
       { status: 403, headers: { "Cache-Control": "no-store" } },
+    )
+  }
+
+  if (!isAdminRequestAuthenticated(request)) {
+    return NextResponse.json(
+      { error: "Administrator authentication required." },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
     )
   }
 

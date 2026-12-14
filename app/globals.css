@@ -1,20 +1,59 @@
 @import "tailwindcss";
 
 :root {
-  --background: #050b1c;
-  --foreground: #f8fafc;
+  color-scheme: dark;
+  --background: #070d17;
+  --foreground: #e8eff7;
+  --fx-surface: #0c1522;
+  --fx-surface-raised: #111d2c;
+  --fx-line: rgb(148 163 184 / 14%);
+  --fx-muted: #91a2b7;
+  --fx-accent: #45d6c5;
+  --fx-blue: #7aa8ff;
 }
 
-* { box-sizing: border-box; }
+* {
+  box-sizing: border-box;
+}
 
-html { background: var(--background); }
+html {
+  background: var(--background);
+}
 
 body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-feature-settings: "ss01" on, "cv11" on;
+  text-rendering: optimizeLegibility;
 }
 
-button { cursor: pointer; }
-button:disabled { cursor: not-allowed; }
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid var(--fx-accent);
+  outline-offset: 3px;
+}
+
+::selection {
+  background: rgb(69 214 197 / 25%);
+  color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

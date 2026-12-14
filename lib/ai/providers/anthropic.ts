@@ -1,4 +1,4 @@
-import type { ModelDefinition, ProviderName } from "@/lib/ai/model-registry";
+import type { ModelDefinition, ProviderName } from "../model-registry.ts";
 
 export type ProviderHealth = {
   provider: ProviderName;
@@ -28,9 +28,9 @@ export async function checkAnthropicHealth(): Promise<ProviderHealth> {
 export function getAnthropicModels(): ModelDefinition[] {
   return [
     {
-      id: "claude-3-5-sonnet",
+      id: "claude-sonnet-5-5",
       provider: "anthropic",
-      label: "Claude 3.5 Sonnet",
+      label: "Claude Sonnet 5.5",
       local: false,
       contextWindow: 200000,
       capabilities: ["chat", "analysis", "code"],

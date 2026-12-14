@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server.js"
+import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
 
 const ENGINE_BASE_URL = "http://127.0.0.1:8765/api/v1/email-security"
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -38,6 +39,13 @@ async function proxy(request: NextRequest, context: RouteContext) {
   }
   if ((!origin && fetchSite !== "same-origin") || (origin && !validOrigin)) {
     return NextResponse.json({ detail: "Same-origin requests only." }, { status: 403 })
+  }
+
+  if (!isAdminRequestAuthenticated(request)) {
+    return NextResponse.json(
+      { error: "Administrator authentication required." },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
+    )
   }
 
   const { path } = await context.params

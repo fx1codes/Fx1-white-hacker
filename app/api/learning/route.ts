@@ -72,7 +72,7 @@ export async function POST(request: NextRequest) {
 
   const action = typeof body.action === "string" ? body.action : ""
   let endpoint: Parameters<typeof callShadowcoreLearning>[0] | null = null
-  let payload: Record<string, unknown> = learningPayload(body)
+  let payload: Record<string, unknown>
 
   if (action === "register-device") {
     endpoint = "learning/devices/register"
@@ -90,13 +90,32 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported learning action." }, { status: 400, headers: noStore })
   }
 
-  if (action === "register-device" && !payload.deviceId) {
-    payload = { ...payload, deviceId: randomUUID() }
-  }
   if (action === "register-device") {
-    payload = { ...payload, deviceToken: randomBytes(48).toString("base64url") }
+    const deviceId = randomUUID()
+    const deviceToken = randomBytes(48).toString("base64url")
+    payload = {
+      ...deviceCredential(),
+      accountId: getFx1AccountId(),
+      deviceId,
+      deviceToken,
+      label: typeof body.label === "string" ? body.label : "",
+    }
+    const result = await callShadowcoreLearning(endpoint, payload)
+    if (result.state === "not_configured") {
+      return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
+    }
+    if (result.state !== "response") {
+      const status = result.state === "authentication_failed" ? 502
+        : result.state === "permission_denied" ? 403 : 503
+      return NextResponse.json({ error: result.state }, { status, headers: noStore })
+    }
+    return NextResponse.json({
+      ...(typeof result.payload === "object" && result.payload !== null ? result.payload : {}),
+      deviceToken,
+    }, { status: result.status, headers: noStore })
   }
 
+  payload = learningPayload(body)
   const result = await callShadowcoreLearning(endpoint, payload)
   if (result.state === "not_configured") {
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
