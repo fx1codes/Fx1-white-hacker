@@ -19,6 +19,7 @@ lib/*
 !lib/ai/
 !lib/osint-catalog.ts
 !lib/crypto-lab.ts
+!lib/shadowcore-dashboard.ts
 lib/ai/*
 !lib/ai/router.ts
 !lib/ai/model-registry.ts
