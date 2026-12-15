@@ -68,7 +68,7 @@ The Next.js dashboard is protected by the administrator session cookie. For loca
 
 Do not commit `.env.local` or share its contents. The checked-in `.env.example` is not loaded as application credentials. Missing or too-short password/signing-secret configuration makes login unavailable; the server does not create or replace credentials.
 
-Start the local frontend with `pnpm dev`, then open `http://localhost:3000/admin-login`. Production credentials must be configured in the hosting provider's server-side environment and have not been verified by this repository.
+Start SHADOWCORE in a separate terminal with `bun run dev` (default port 3000). In the WHITE HACKER root, start the frontend with `pnpm dev -- --port 3001`, then open `http://localhost:3001/admin-login`; after administrator sign-in, open the Training Centre at `http://localhost:3001/`. See [OPENCODE-SETUP.md](OPENCODE-SETUP.md) for the separate development-tool setup. Production credentials must be configured in the hosting provider's server-side environment and have not been verified by this repository.
 
 ## SHADOWCORE service and learning integration
 
@@ -87,7 +87,7 @@ The Training Centre uses same-origin authenticated WHITE HACKER routes and signe
 
 Lessons, text materials, manual owner observations, and corrections are proposed and must be explicitly approved before Brain can retrieve them. Content is bounded plain text; uploaded files are not OCR-processed. Source name, content hash, confidence, version, feedback, and learning events are stored in the SHADOWCORE Neon schema. Manual observation entry does not activate cameras, microphones, or background sensing. Fine-tuning is not implemented; persistent memory and approved knowledge remain separate from model training. Configure Neon server-side in SHADOWCORE (`FX1_NEON_DATABASE_URL`, `FX1_NEON_PROJECT_ID`, `FX1_NEON_BRANCH_ID`); the service does not auto-run migrations. See SHADOWCORE `SECURITY.md` for the additive schema, migration command, and operational limits.
 
-For local development, WHITE HACKER and SHADOWCORE both default to port 3000; run Next.js on a separate port (for example 3001) and set `SHADOWCORE_ORIGIN` to the SHADOWCORE listener. SHADOWCORE development mode binds to all interfaces, so restrict its port with the host firewall or use an isolated development network. The local HTTP exception is only for loopback development.
+For local development, run WHITE HACKER on port 3001 and set `SHADOWCORE_ORIGIN=http://127.0.0.1:3000` only for isolated loopback development. SHADOWCORE development mode binds to all interfaces, so restrict its port with the host firewall or use an isolated development network. The local HTTP exception is only for loopback development.
 
 5. Linux Security
 

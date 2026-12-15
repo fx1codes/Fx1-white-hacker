@@ -39,7 +39,9 @@ async function parseBody(request: NextRequest): Promise<Record<string, unknown>>
 }
 
 function learningPayload(body: Record<string, unknown>) {
-  return { ...deviceCredential(), ...body }
+  // The browser may supply learning fields, never the authenticated account or
+  // enrolled device identity used for the signed SHADOWCORE request.
+  return { ...body, ...deviceCredential() }
 }
 
 export async function GET(request: NextRequest) {
@@ -80,6 +82,8 @@ export async function POST(request: NextRequest) {
     endpoint = "learning/devices/revoke"
   } else if (action === "lesson") {
     endpoint = "learning/records/lesson"
+  } else if (action === "instruction") {
+    endpoint = "learning/records/instruction"
   } else if (action === "observation") {
     endpoint = "learning/observations"
   } else if (action === "feedback") {

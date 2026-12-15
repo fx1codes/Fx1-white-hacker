@@ -5,6 +5,7 @@ import { NextRequest } from "next/server.js"
 import "./support/auth-test-database.ts"
 import { ADMIN_COOKIE, ADMIN_EMAIL, createAdminSession } from "../lib/admin-session.ts"
 import { POST as reviewLearningRecord } from "../app/api/learning/[recordId]/route.ts"
+import { DELETE as deleteLearningRecordRoute } from "../app/api/learning/[recordId]/route.ts"
 import { POST as postLearningAction } from "../app/api/learning/route.ts"
 import { POST as postAiChat } from "../app/api/ai/chat/route.ts"
 import {
@@ -321,8 +322,8 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
 test("Training Centre Brain action adds a server-generated request ID", async () => {
   configureRouteEnvironment()
   process.env.FX1_ACCOUNT_ID = `fx1_${"c".repeat(64)}`
-  process.env.FX1_DEVICE_ID = "test-device"
-  process.env.FX1_DEVICE_TOKEN = "synthetic-device-token"
+  process.env.FX1_DEVICE_ID = "server-enrolled-device"
+  process.env.FX1_DEVICE_TOKEN = "synthetic-server-device-token"
   let body: Record<string, unknown> | undefined
   globalThis.fetch = async (_input, init) => {
     body = JSON.parse(String(init?.body)) as Record<string, unknown>
@@ -331,11 +332,16 @@ test("Training Centre Brain action adds a server-generated request ID", async ()
   const response = await postLearningAction(new NextRequest("https://white-hacker.example.test/api/learning", {
     method: "POST",
     headers: { cookie: validAdminCookie(), origin: "https://white-hacker.example.test", "content-type": "application/json" },
-    body: JSON.stringify({ action: "brain-query", prompt: "synthetic request" }),
+    body: JSON.stringify({
+      action: "brain-query", prompt: "synthetic request", accountId: "attacker-account",
+      deviceId: "attacker-device", deviceToken: "attacker-token", requestId: "attacker-request",
+    }),
   }))
   assert.equal(response.status, 200)
   assert.match(String(body?.requestId), /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.equal(body?.accountId, process.env.FX1_ACCOUNT_ID)
+  assert.equal(body?.deviceId, "server-enrolled-device")
+  assert.equal(body?.deviceToken, "synthetic-server-device-token")
   assert.equal(body?.prompt, "synthetic request")
 })
 
@@ -672,4 +678,27 @@ test("knowledge review preserves upstream permission-denied status", async () =>
   })
 
   assert.equal(response.status, 403)
+})
+
+test("learning deletion forwards only server-side account and enrolled device identity", async () => {
+  configureRouteEnvironment()
+  process.env.FX1_ACCOUNT_ID = `fx1_${"d".repeat(64)}`
+  process.env.FX1_DEVICE_ID = "server-enrolled-device"
+  process.env.FX1_DEVICE_TOKEN = "synthetic-server-device-token"
+  let forwardedUrl = ""
+  let forwarded: Record<string, unknown> = {}
+  globalThis.fetch = async (input, init) => {
+    forwardedUrl = new URL(String(input)).pathname
+    forwarded = JSON.parse(String(init?.body)) as Record<string, unknown>
+    return Response.json({ deleted: true })
+  }
+  const response = await deleteLearningRecordRoute(new NextRequest("https://white-hacker.example.test/api/learning/123e4567-e89b-42d3-a456-426614174001", {
+    method: "DELETE",
+    headers: { origin: "https://white-hacker.example.test", cookie: validAdminCookie() },
+  }), { params: Promise.resolve({ recordId: "123e4567-e89b-42d3-a456-426614174001" }) })
+  assert.equal(response.status, 200)
+  assert.equal(forwardedUrl, "/api/integrations/white-hacker/v1/learning/records/123e4567-e89b-42d3-a456-426614174001/delete")
+  assert.equal(forwarded.accountId, process.env.FX1_ACCOUNT_ID)
+  assert.equal(forwarded.deviceId, "server-enrolled-device")
+  assert.equal(forwarded.deviceToken, "synthetic-server-device-token")
 })

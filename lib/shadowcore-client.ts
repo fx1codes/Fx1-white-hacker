@@ -66,6 +66,8 @@ export type LearningEndpoint =
   | "learning/devices/register"
   | "learning/devices/revoke"
   | "learning/records/lesson"
+  | "learning/records/instruction"
+  | "learning/records/delete"
   | "learning/observations"
   | "learning/feedback"
   | "learning/records/review"
@@ -77,6 +79,8 @@ const LEARNING_PATHS: Record<LearningEndpoint, string> = {
   "learning/devices/register": "/api/integrations/white-hacker/v1/learning/devices/register",
   "learning/devices/revoke": "/api/integrations/white-hacker/v1/learning/devices/revoke",
   "learning/records/lesson": "/api/integrations/white-hacker/v1/learning/records/lesson",
+  "learning/records/instruction": "/api/integrations/white-hacker/v1/learning/records/instruction",
+  "learning/records/delete": "/api/integrations/white-hacker/v1/learning/records",
   "learning/observations": "/api/integrations/white-hacker/v1/learning/observations",
   "learning/feedback": "/api/integrations/white-hacker/v1/learning/feedback",
   "learning/records/review": "/api/integrations/white-hacker/v1/learning/records/review",
@@ -332,8 +336,8 @@ export async function callShadowcoreLearning(
     onTiming: options.onTiming,
   }
   const path = LEARNING_PATHS[endpoint]
-  const resolvedPath = endpoint === "learning/records/review" && typeof payload?.recordId === "string"
-    ? `/api/integrations/white-hacker/v1/learning/records/${encodeURIComponent(payload.recordId)}/review`
+  const resolvedPath = (endpoint === "learning/records/review" || endpoint === "learning/records/delete") && typeof payload?.recordId === "string"
+    ? `/api/integrations/white-hacker/v1/learning/records/${encodeURIComponent(payload.recordId)}/${endpoint === "learning/records/delete" ? "delete" : "review"}`
     : path
   return requestEndpoint(
     config,

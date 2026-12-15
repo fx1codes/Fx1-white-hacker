@@ -4,11 +4,12 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from "react"
 
 type LearningRecord = {
   recordId: string
-  kind: "lesson" | "correction" | "observation"
+  kind: "lesson" | "correction" | "observation" | "instruction"
   status: "proposed" | "approved" | "rejected"
   title: string
   content: string
   sourceName: string
+  category: string
   confidence: number
   version: number
   sourceSha256: string
@@ -30,6 +31,9 @@ export function LearningCentre() {
   const [busy, setBusy] = useState(false)
   const [title, setTitle] = useState("")
   const [sourceName, setSourceName] = useState("")
+  const [recordKind, setRecordKind] = useState<"lesson" | "instruction">("lesson")
+  const [category, setCategory] = useState("general")
+  const [categoryFilter, setCategoryFilter] = useState("all")
   const [content, setContent] = useState("")
   const [confidence, setConfidence] = useState("0.8")
   const [enrollmentNotice, setEnrollmentNotice] = useState("")
@@ -46,7 +50,8 @@ export function LearningCentre() {
   const visibleRecords = (snapshot?.records ?? []).filter((record) =>
     `${record.title} ${record.content} ${record.sourceName} ${record.kind} ${record.status}`
       .toLocaleLowerCase().includes(knowledgeSearch.trim().toLocaleLowerCase()),
-  )
+  ).filter((record) => categoryFilter === "all" || record.category === categoryFilter)
+  const categories = [...new Set((snapshot?.records ?? []).map((record) => record.category))].sort()
 
   async function load() {
     try {
@@ -100,11 +105,12 @@ export function LearningCentre() {
     event.preventDefault()
     try {
       await postAction({
-        action: "lesson",
+        action: recordKind,
         title,
         sourceName: sourceName || "Owner lesson",
         content,
         confidence: Number(confidence),
+        category,
       })
       setTitle("")
       setSourceName("")
@@ -153,6 +159,26 @@ export function LearningCentre() {
       await load()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Review failed.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeRecord(recordId: string) {
+    if (!window.confirm("Delete this learning record? Its content will be erased; the audit will retain its ID and source hash.")) return
+    setBusy(true)
+    setError("")
+    try {
+      const response = await fetch(`/api/learning/${encodeURIComponent(recordId)}`, {
+        method: "DELETE",
+        headers: { Origin: window.location.origin },
+        cache: "no-store",
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Delete failed.")
+      await load()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Delete failed.")
     } finally {
       setBusy(false)
     }
@@ -211,6 +237,7 @@ export function LearningCentre() {
             content: correctionContent,
             sourceName: "Owner correction",
             confidence: Number(confidence),
+            category,
             ...(supersedesId ? { supersedesId } : {}),
           },
         } : {}),
@@ -262,6 +289,15 @@ export function LearningCentre() {
       <form onSubmit={submitLesson} className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
         <h3 className="text-sm font-semibold text-white">Teach FX1</h3>
         <div className="mt-4 grid gap-4 md:grid-cols-2">
+          <label className="text-xs text-slate-400">What should FX1 learn?
+            <select value={recordKind} onChange={(event) => setRecordKind(event.target.value as typeof recordKind)} className="mt-2 w-full rounded-xl border border-white/10 bg-[#0a1320] px-3 py-3 text-sm text-white">
+              <option value="lesson">Reference knowledge</option>
+              <option value="instruction">Persistent personal instruction</option>
+            </select>
+          </label>
+          <label className="text-xs text-slate-400">Category
+            <input required maxLength={40} pattern="[A-Za-z0-9][A-Za-z0-9 _-]{0,39}" value={category} onChange={(event) => setCategory(event.target.value)} placeholder="general" className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+          </label>
           <label className="text-xs text-slate-400">Title
             <input required maxLength={160} value={title} onChange={(event) => setTitle(event.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
           </label>
@@ -279,7 +315,7 @@ export function LearningCentre() {
           <label className="text-xs text-slate-400">Upload text file
             <input type="file" accept=".txt,.md,.json,text/plain,text/markdown,application/json" onChange={uploadMaterial} className="mt-2 block text-xs text-slate-300" />
           </label>
-          <button type="submit" disabled={busy} className="min-h-11 rounded-xl bg-cyan-300 px-4 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit for approval</button>
+          <button type="submit" disabled={busy} className="min-h-11 rounded-xl bg-cyan-300 px-4 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit {recordKind} for approval</button>
         </div>
       </form>
 
@@ -341,13 +377,19 @@ export function LearningCentre() {
         <label className="mt-3 block text-xs text-slate-400">Search stored learning
           <input value={knowledgeSearch} onChange={(event) => setKnowledgeSearch(event.target.value)} placeholder="Search titles, content, source, status" className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
         </label>
+        <label className="mt-3 block text-xs text-slate-400">Filter by category
+          <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-[#0a1320] px-3 py-3 text-sm text-white">
+            <option value="all">All categories</option>
+            {categories.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
+        </label>
         <div className="mt-4 space-y-3">
           {visibleRecords.map((record) => (
             <article key={record.recordId} className="rounded-xl border border-white/10 p-4">
               <div className="flex flex-wrap justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium text-slate-100">{record.title}</p>
-                  <p className="mt-1 text-xs text-slate-500">{record.status} · {record.kind} · v{record.version} · confidence {record.confidence}</p>
+                  <p className="mt-1 text-xs text-slate-500">{record.status} · {record.kind} · {record.category} · v{record.version} · confidence {record.confidence}</p>
                   <p className="mt-1 text-[10px] text-slate-600">Updated {new Date(record.updatedAt).toLocaleString()}</p>
                   <p className="mt-1 break-all text-[10px] text-slate-600">sha256 {record.sourceSha256}</p>
                 </div>
@@ -357,6 +399,7 @@ export function LearningCentre() {
                     <button type="button" disabled={busy} onClick={() => void review(record.recordId, "reject")} className="rounded-lg border border-rose-300/30 px-3 py-2 text-xs text-rose-200">Reject</button>
                   </div>
                 )}
+                <button type="button" disabled={busy} onClick={() => void removeRecord(record.recordId)} className="rounded-lg border border-rose-300/30 px-3 py-2 text-xs text-rose-200">Delete</button>
               </div>
               <p className="mt-3 max-h-28 overflow-auto whitespace-pre-wrap text-xs leading-5 text-slate-300">{record.content}</p>
             </article>
@@ -397,6 +440,7 @@ export function LearningCentre() {
             {snapshot?.events.map((event) => (
               <div key={event.eventId} className="rounded-lg border border-white/[0.07] px-3 py-2">
                 <p className="text-xs text-slate-300">{event.action}</p>
+                {typeof event.detail.recordId === "string" && <p className="mt-1 break-all font-mono text-[10px] text-slate-600">record {event.detail.recordId}</p>}
                 <p className="mt-1 text-[10px] text-slate-600">{new Date(event.createdAt).toLocaleString()}</p>
               </div>
             ))}
