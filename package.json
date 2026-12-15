@@ -13,7 +13,8 @@
     "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts",
     "start": "next start",
     "lint": "eslint --ignore-pattern .pytest_cache --ignore-pattern .venv --ignore-pattern .venv-kali --ignore-pattern .next",
-    "auth:hash-password": "node scripts/hash-admin-password.mjs"
+    "auth:hash-password": "node scripts/hash-admin-password.mjs",
+    "staging:acceptance": "node --experimental-strip-types scripts/staging-acceptance.ts"
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",
