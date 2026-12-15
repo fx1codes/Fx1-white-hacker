@@ -63,8 +63,6 @@ type EndpointResponse = ShadowcoreEndpointResult
 export type LearningEndpoint =
   | "learning/status"
   | "learning/read"
-  | "learning/devices/register"
-  | "learning/devices/revoke"
   | "learning/records/lesson"
   | "learning/records/instruction"
   | "learning/records/delete"
@@ -76,8 +74,6 @@ export type LearningEndpoint =
 const LEARNING_PATHS: Record<LearningEndpoint, string> = {
   "learning/status": "/api/integrations/white-hacker/v1/learning/status",
   "learning/read": "/api/integrations/white-hacker/v1/learning/read",
-  "learning/devices/register": "/api/integrations/white-hacker/v1/learning/devices/register",
-  "learning/devices/revoke": "/api/integrations/white-hacker/v1/learning/devices/revoke",
   "learning/records/lesson": "/api/integrations/white-hacker/v1/learning/records/lesson",
   "learning/records/instruction": "/api/integrations/white-hacker/v1/learning/records/instruction",
   "learning/records/delete": "/api/integrations/white-hacker/v1/learning/records",
@@ -246,7 +242,7 @@ async function requestEndpoint(
   }
 }
 
-function hasAnyServiceConfiguration(env: ClientEnvironment): boolean {
+export function hasAnyShadowcoreServiceConfiguration(env: ClientEnvironment = process.env): boolean {
   return Boolean(
     env.SHADOWCORE_ORIGIN?.trim() ||
     env.SHADOWCORE_SERVICE_KEY_ID?.trim() ||
@@ -325,7 +321,7 @@ export async function callShadowcoreLearning(
 ): Promise<ShadowcoreEndpointResult> {
   const env = options.env ?? process.env
   const config = loadConfiguration(env)
-  if (!config) return hasAnyServiceConfiguration(env)
+  if (!config) return hasAnyShadowcoreServiceConfiguration(env)
     ? { state: "configuration_error" }
     : { state: "not_configured" }
   const requestOptions = {

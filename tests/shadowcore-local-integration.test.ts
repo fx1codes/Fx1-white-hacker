@@ -7,6 +7,7 @@ import fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import test from "node:test"
 import { callShadowcoreLearning } from "../lib/shadowcore-client.ts"
 
@@ -15,9 +16,10 @@ const DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
 const REQUEST_ID = "bc53c284-0c07-47ea-860f-1dcc1b2eb6d7"
 const KEY_ID = "white-hacker-local-integration"
 const DEVICE_TOKEN = randomBytes(32).toString("base64url")
-const shadowcoreRequire = createRequire(new URL("../../shadow-core/package.json", import.meta.url))
+const shadowcoreRoot = process.env.FX1_SHADOWCORE_TEST_ROOT?.trim() || fileURLToPath(new URL("../../shadow-core/", import.meta.url))
+const shadowcoreRequire = createRequire(path.join(shadowcoreRoot, "package.json"))
 const importShadowcoreModule = (relativePath: string) =>
-  import(new URL(relativePath, import.meta.url).href)
+  import(pathToFileURL(path.resolve(shadowcoreRoot, relativePath.split("/shadow-core/").at(-1) ?? relativePath)).href)
 type IntegrationState = {
   serviceIntegrations: Array<{ keys: Array<{ id: string; permissions: string[] }> }>
   settings: { supervisorIntervalMs: number }
@@ -125,7 +127,7 @@ test("WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP", 
         query: async (sql: string, params: unknown[] = []) => {
           if (sql.includes("UPDATE fx1_devices")) {
             const authorized = params[0] === ACCOUNT_ID && params[1] === DEVICE_ID && params[2] === expectedTokenHash
-            return { rows: authorized ? [{ device_id: DEVICE_ID }] : [], rowCount: authorized ? 1 : 0 }
+            return { rows: authorized ? [{ device_id: DEVICE_ID, profile: "windows_workstation" }] : [], rowCount: authorized ? 1 : 0 }
           }
           if (sql.includes("SELECT record_id, title, content")) return { rows: [], rowCount: 0 }
           if (sql.includes("INSERT INTO fx1_brain_interactions")) {
@@ -375,9 +377,9 @@ test("WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP", 
         requestBody({ deviceId: "1cfbf96a-60de-4ee0-a711-0e52b1569540" }),
         requestBody({ deviceToken: randomBytes(32).toString("base64url") }),
       ]) {
-        const denied = await elapsedCall(payload)
-        assert.equal(denied.result.state, "authentication_failed")
-        assert.equal(denied.httpStatus, 401)
+        const denied = await elapsedCall(payload, { timeoutMs: 10_000 })
+        assert.equal(denied.result.state, "authentication_failed", JSON.stringify({ status: denied.httpStatus, body: denied.responseBody }))
+        assert.equal(denied.httpStatus, 401, JSON.stringify(denied.responseBody))
       }
       assert.equal(providerCalls, before)
     })

@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server.js";
 
 import { routeRequest } from "../../../../lib/ai/router.ts";
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts";
-import { callShadowcoreLearning, isShadowcoreFallbackAllowed } from "../../../../lib/shadowcore-client.ts";
-import { getFx1AccountId } from "../../../../lib/fx1-account.ts";
+import { callShadowcoreLearning, hasAnyShadowcoreServiceConfiguration, isShadowcoreFallbackAllowed } from "../../../../lib/shadowcore-client.ts";
+import { readFx1DeviceConfiguration } from "../../../../lib/fx1-device.ts";
 import { MAX_CHAT_BODY_BYTES, parseChatRequestBody } from "../../../../lib/ai/chat-contract.ts";
 
 export async function GET(request: NextRequest) {
@@ -41,20 +41,22 @@ export async function POST(request: NextRequest) {
     if (!messages) return NextResponse.json({ error: "Messages must contain 1–20 user/assistant entries, end with a user message, and stay within per-message limits." }, { status: 400 });
     if (body.provider === "auto") {
       const requestId = crypto.randomUUID();
-      const deviceId = process.env.FX1_DEVICE_ID?.trim();
-      const deviceToken = process.env.FX1_DEVICE_TOKEN;
-      if (Boolean(deviceId) !== Boolean(deviceToken)) {
-        return NextResponse.json({ error: "SHADOWCORE device configuration is incomplete.", requestId }, { status: 502 });
+      const deviceConfiguration = readFx1DeviceConfiguration();
+      const centralBrainConfigured = hasAnyShadowcoreServiceConfiguration() || deviceConfiguration.state !== "missing";
+      if (centralBrainConfigured && deviceConfiguration.state !== "configured") {
+        return NextResponse.json({ error: `SHADOWCORE device credentials are ${deviceConfiguration.state}. Complete administrator enrollment; local AI fallback is disabled while SHADOWCORE is configured.`, requestId }, { status: 503 });
       }
-      const brain = !deviceId && !deviceToken
+      const brain = !centralBrainConfigured
         ? { state: "not_configured" as const }
-        : await (async () => {
+        : deviceConfiguration.state === "configured"
+        ? await (async () => {
         const prompt = messages.map((message) => `${message.role}: ${message.content}`).join("\n\n").slice(-12_000);
         return callShadowcoreLearning("brain/query", {
-          accountId: getFx1AccountId(), deviceId, deviceToken, requestId,
+          ...deviceConfiguration.credential, requestId,
           userContext: "authenticated FX1 administrator", prompt,
         });
-      })();
+      })()
+        : { state: "configuration_error" as const };
 
       if (brain.state === "response") {
         const payload = brain.payload;
@@ -76,6 +78,10 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ error: "SHADOWCORE returned an invalid or uncorrelated Brain response.", requestId }, { status: 502 });
         }
         return NextResponse.json({ content, provider: responseBody.message?.providerUsed ?? "shadowcore-brain", model: responseBody.message?.modelUsed ?? "selected-by-shadowcore", requestId, interactionId: responseBody.interactionId, backend: "shadowcore" });
+      }
+
+      if (centralBrainConfigured && brain.state === "not_configured") {
+        return NextResponse.json({ error: "SHADOWCORE service configuration is incomplete; local AI fallback is disabled while SHADOWCORE is configured.", requestId }, { status: 503 });
       }
 
       if (!isShadowcoreFallbackAllowed(brain)) {

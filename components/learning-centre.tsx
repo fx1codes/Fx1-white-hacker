@@ -36,7 +36,6 @@ export function LearningCentre() {
   const [categoryFilter, setCategoryFilter] = useState("all")
   const [content, setContent] = useState("")
   const [confidence, setConfidence] = useState("0.8")
-  const [enrollmentNotice, setEnrollmentNotice] = useState("")
   const [observation, setObservation] = useState("")
   const [feedbackCategory, setFeedbackCategory] = useState<"helpful" | "incorrect" | "incomplete">("incorrect")
   const [feedbackNote, setFeedbackNote] = useState("")
@@ -181,29 +180,6 @@ export function LearningCentre() {
       setError(caught instanceof Error ? caught.message : "Delete failed.")
     } finally {
       setBusy(false)
-    }
-  }
-
-  async function registerDevice() {
-    if (!window.confirm("Register this browser as an FX1 device? Its one-time credential will be copied to the clipboard. Continue only on a trusted owner device.")) return
-    try {
-      const result = await postAction({ action: "register-device", label: "WHITE HACKER owner device" })
-      if (typeof result.deviceId === "string" && typeof result.deviceToken === "string") {
-        await navigator.clipboard.writeText(`FX1_DEVICE_ID=${result.deviceId}\nFX1_DEVICE_TOKEN=${result.deviceToken}`)
-        setEnrollmentNotice("One-time device credential copied. Install it directly into the deployment secret manager now; it is not retained in page state. If clipboard copy failed, revoke this device and enroll it again.")
-      }
-      await load()
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Device registration failed.")
-    }
-  }
-
-  async function revokeDevice(deviceId: string) {
-    try {
-      await postAction({ action: "revoke-device", targetDeviceId: deviceId })
-      await load()
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Device revocation failed.")
     }
   }
 
@@ -411,8 +387,7 @@ export function LearningCentre() {
       <section className="grid gap-4 md:grid-cols-2">
         <article className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
           <h3 className="text-sm font-semibold text-white">Registered devices</h3>
-          <button type="button" onClick={() => void registerDevice()} disabled={busy} className="mt-3 rounded-lg border border-cyan-300/30 px-3 py-2 text-xs text-cyan-200">Register another device</button>
-          {enrollmentNotice && <p role="status" className="mt-3 rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-[10px] text-amber-100">{enrollmentNotice}</p>}
+          <p className="mt-2 text-xs leading-5 text-slate-500">Enrollment, credential rotation, and revocation are controlled by a SHADOWCORE administrator. WHITE HACKER never issues device credentials.</p>
           <div className="mt-4 space-y-2">
             {snapshot?.devices.map((device) => (
               <div key={device.deviceId} className="flex items-center justify-between gap-3 rounded-xl border border-white/10 px-3 py-3">
@@ -420,7 +395,7 @@ export function LearningCentre() {
                   <p className="truncate text-xs text-slate-200">{device.label}</p>
                   <p className="mt-1 break-all text-[10px] text-slate-600">{device.deviceId}</p>
                 </div>
-                {!device.revokedAt && <button type="button" onClick={() => void revokeDevice(device.deviceId)} className="shrink-0 rounded-lg border border-rose-300/30 px-2 py-1.5 text-[10px] text-rose-200">Revoke</button>}
+                <p className="shrink-0 text-[10px] text-slate-500">{device.revokedAt ? "Revoked" : "Enrolled"}</p>
               </div>
             ))}
           </div>

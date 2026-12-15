@@ -16,6 +16,7 @@ import {
   type ShadowcoreStatus,
 } from "../lib/shadowcore-client.ts"
 import { getFx1AccountId } from "../lib/fx1-account.ts"
+import { readFx1DeviceConfiguration } from "../lib/fx1-device.ts"
 import { GET } from "../app/api/shadowcore/status/route.ts"
 
 const SERVICE_ORIGIN = "https://shadowcore.example.test"
@@ -62,6 +63,9 @@ function configureRouteEnvironment(): void {
   process.env.SHADOWCORE_SERVICE_PRIVATE_KEY = privateKeyPem
   delete process.env.SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV
   process.env.FX1_SESSION_SECRET = SESSION_SECRET
+  process.env.FX1_ACCOUNT_ID = `fx1_${"a".repeat(64)}`
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
 }
 
 function verificationBody(keyId = SERVICE_KEY_ID): object {
@@ -119,9 +123,38 @@ test("configured FX1 account IDs are validated and rejected rather than silently
   process.env.FX1_ACCOUNT_ID = ` fx1_${"a".repeat(64)} `
   assert.equal(getFx1AccountId(), `fx1_${"a".repeat(64)}`)
   process.env.FX1_ACCOUNT_ID = "invalid"
-  assert.throws(() => getFx1AccountId(), /FX1_ACCOUNT_ID must use the format/)
+  assert.throws(() => getFx1AccountId(), /FX1_ACCOUNT_ID must be set/)
   process.env.FX1_ACCOUNT_ID = ""
-  assert.throws(() => getFx1AccountId(), /FX1_ACCOUNT_ID must use the format/)
+  assert.throws(() => getFx1AccountId(), /FX1_ACCOUNT_ID must be set/)
+})
+
+test("device credentials require an explicit account and SHADOWCORE-issued UUID/token shape", () => {
+  for (const name of ["FX1_ACCOUNT_ID", "FX1_DEVICE_ID", "FX1_DEVICE_TOKEN"]) delete process.env[name]
+  assert.deepEqual(readFx1DeviceConfiguration(), { state: "missing" })
+  process.env.FX1_ACCOUNT_ID = `fx1_${"a".repeat(64)}`
+  process.env.FX1_DEVICE_ID = "not-a-device-uuid"
+  process.env.FX1_DEVICE_TOKEN = "token"
+  assert.deepEqual(readFx1DeviceConfiguration(), { state: "invalid" })
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
+  assert.deepEqual(readFx1DeviceConfiguration(), {
+    state: "configured",
+    credential: { accountId: process.env.FX1_ACCOUNT_ID, deviceId: process.env.FX1_DEVICE_ID, deviceToken: process.env.FX1_DEVICE_TOKEN },
+  })
+})
+
+test("Training Centre cannot issue its own device credentials", async () => {
+  configureRouteEnvironment()
+  let forwarded = false
+  globalThis.fetch = async () => { forwarded = true; return Response.json({ deviceToken: "must-not-exist" }) }
+  const response = await postLearningAction(new NextRequest("https://white-hacker.example.test/api/learning", {
+    method: "POST",
+    headers: { cookie: validAdminCookie(), origin: "https://white-hacker.example.test", "content-type": "application/json" },
+    body: JSON.stringify({ action: "register-device", label: "synthetic" }),
+  }))
+  assert.equal(response.status, 400)
+  assert.equal(forwarded, false)
+  assert.doesNotMatch(await response.text(), /deviceToken/i)
 })
 
 test("canonical signing covers method, original URL, timestamp, nonce, and raw body hash", () => {
@@ -271,8 +304,8 @@ test("Brain transport, timeout, malformed response, and configuration outcomes c
 test("automatic AI chat sends an Ed25519-signed Brain request and returns the correlated response", async () => {
   configureRouteEnvironment()
   process.env.FX1_ACCOUNT_ID = `fx1_${"b".repeat(64)}`
-  process.env.FX1_DEVICE_ID = "device-test"
-  process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
   let callCount = 0
   globalThis.fetch = async (input, init) => {
     callCount += 1
@@ -295,8 +328,8 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
     })
     assert.equal(verify(null, canonical, publicKeyObject, Buffer.from(headers.get("x-fx1-signature") ?? "", "base64url")), true)
     assert.equal(requestBody.accountId, process.env.FX1_ACCOUNT_ID)
-    assert.equal(requestBody.deviceId, "device-test")
-    assert.equal(requestBody.deviceToken, "test-only-device-token")
+    assert.equal(requestBody.deviceId, "c5de6209-fc31-4f58-9903-3e81170ab8d7")
+    assert.equal(requestBody.deviceToken, "A".repeat(43))
     assert.match(String(requestBody.requestId), /^[0-9a-f-]{36}$/i)
     assert.match(String(requestBody.prompt), /user: summarize this/)
     return Response.json({
@@ -322,8 +355,8 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
 test("Training Centre Brain action adds a server-generated request ID", async () => {
   configureRouteEnvironment()
   process.env.FX1_ACCOUNT_ID = `fx1_${"c".repeat(64)}`
-  process.env.FX1_DEVICE_ID = "server-enrolled-device"
-  process.env.FX1_DEVICE_TOKEN = "synthetic-server-device-token"
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "B".repeat(43)
   let body: Record<string, unknown> | undefined
   globalThis.fetch = async (_input, init) => {
     body = JSON.parse(String(init?.body)) as Record<string, unknown>
@@ -340,15 +373,15 @@ test("Training Centre Brain action adds a server-generated request ID", async ()
   assert.equal(response.status, 200)
   assert.match(String(body?.requestId), /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.equal(body?.accountId, process.env.FX1_ACCOUNT_ID)
-  assert.equal(body?.deviceId, "server-enrolled-device")
-  assert.equal(body?.deviceToken, "synthetic-server-device-token")
+  assert.equal(body?.deviceId, "c5de6209-fc31-4f58-9903-3e81170ab8d7")
+  assert.equal(body?.deviceToken, "B".repeat(43))
   assert.equal(body?.prompt, "synthetic request")
 })
 
 test("automatic AI chat does not fall back to a provider on SHADOWCORE permission denial", async () => {
   configureRouteEnvironment()
-  process.env.FX1_DEVICE_ID = "device-test"
-  process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
   process.env.OPENAI_API_KEY = "must-not-be-used"
   let callCount = 0
   globalThis.fetch = async () => {
@@ -374,8 +407,8 @@ test("automatic AI chat does not fall back when configured Brain is unavailable"
   ] as const
   for (const [status, fallbackAllowed] of cases) await t.test(`HTTP ${status}`, async () => {
     configureRouteEnvironment()
-    process.env.FX1_DEVICE_ID = "device-test"
-    process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
+    process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+    process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
     process.env.OPENAI_API_KEY = "generated-test-key"
     let callCount = 0
     globalThis.fetch = async (input) => {
@@ -398,8 +431,8 @@ test("automatic AI chat does not fall back when configured Brain is unavailable"
 test("automatic AI chat rejects missing and mismatched Brain request IDs without fallback", async (t) => {
   for (const correlation of ["missing", "mismatched"] as const) await t.test(correlation, async () => {
     configureRouteEnvironment()
-    process.env.FX1_DEVICE_ID = "device-test"
-    process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
+    process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+    process.env.FX1_DEVICE_TOKEN = "A".repeat(43)
     process.env.OPENAI_API_KEY = "must-not-be-used"
     let callCount = 0
     globalThis.fetch = async () => {
@@ -660,8 +693,8 @@ test("status route does not forward browser credentials or expose service secret
 
 test("knowledge review preserves upstream permission-denied status", async () => {
   configureRouteEnvironment()
-  process.env.FX1_DEVICE_ID = "registered-device"
-  process.env.FX1_DEVICE_TOKEN = "device-secret"
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "C".repeat(43)
   globalThis.fetch = async () => new Response(null, { status: 403 })
   const request = new NextRequest("https://white-hacker.example.test/api/learning/record-1", {
     method: "POST",
@@ -683,8 +716,8 @@ test("knowledge review preserves upstream permission-denied status", async () =>
 test("learning deletion forwards only server-side account and enrolled device identity", async () => {
   configureRouteEnvironment()
   process.env.FX1_ACCOUNT_ID = `fx1_${"d".repeat(64)}`
-  process.env.FX1_DEVICE_ID = "server-enrolled-device"
-  process.env.FX1_DEVICE_TOKEN = "synthetic-server-device-token"
+  process.env.FX1_DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
+  process.env.FX1_DEVICE_TOKEN = "B".repeat(43)
   let forwardedUrl = ""
   let forwarded: Record<string, unknown> = {}
   globalThis.fetch = async (input, init) => {
@@ -699,6 +732,6 @@ test("learning deletion forwards only server-side account and enrolled device id
   assert.equal(response.status, 200)
   assert.equal(forwardedUrl, "/api/integrations/white-hacker/v1/learning/records/123e4567-e89b-42d3-a456-426614174001/delete")
   assert.equal(forwarded.accountId, process.env.FX1_ACCOUNT_ID)
-  assert.equal(forwarded.deviceId, "server-enrolled-device")
-  assert.equal(forwarded.deviceToken, "synthetic-server-device-token")
+  assert.equal(forwarded.deviceId, "c5de6209-fc31-4f58-9903-3e81170ab8d7")
+  assert.equal(forwarded.deviceToken, "B".repeat(43))
 })
