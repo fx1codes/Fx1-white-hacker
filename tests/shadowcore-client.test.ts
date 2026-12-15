@@ -5,6 +5,7 @@ import { NextRequest } from "next/server.js"
 import "./support/auth-test-database.ts"
 import { ADMIN_COOKIE, ADMIN_EMAIL, createAdminSession } from "../lib/admin-session.ts"
 import { POST as reviewLearningRecord } from "../app/api/learning/[recordId]/route.ts"
+import { POST as postLearningAction } from "../app/api/learning/route.ts"
 import { POST as postAiChat } from "../app/api/ai/chat/route.ts"
 import {
   canonicalizeShadowcoreRequest,
@@ -229,8 +230,8 @@ test("Brain HTTP outcomes have explicit classifications and fallback decisions",
     [400, "invalid_request", false], [401, "authentication_failed", false],
     [403, "permission_denied", false], [404, "endpoint_not_found", false],
     [429, "rate_limited", false], [500, "upstream_error", false],
-    [502, "upstream_error", false], [503, "service_unavailable", true],
-    [504, "service_unavailable", true],
+    [502, "upstream_error", false], [503, "service_unavailable", false],
+    [504, "service_unavailable", false],
   ] as const
   for (const [status, classification, fallback] of cases) {
     await t.test(`HTTP ${status}`, async () => {
@@ -245,8 +246,8 @@ test("Brain HTTP outcomes have explicit classifications and fallback decisions",
 
 test("Brain transport, timeout, malformed response, and configuration outcomes classify safely", async (t) => {
   const cases: Array<{ name: string; fetcher: typeof fetch; expected: string; fallback: boolean }> = [
-    { name: "network failure", fetcher: async () => { throw new TypeError("offline") }, expected: "service_unavailable", fallback: true },
-    { name: "timeout", fetcher: async () => { throw new DOMException("deadline", "TimeoutError") }, expected: "service_unavailable", fallback: true },
+    { name: "network failure", fetcher: async () => { throw new TypeError("offline") }, expected: "service_unavailable", fallback: false },
+    { name: "timeout", fetcher: async () => { throw new DOMException("deadline", "TimeoutError") }, expected: "service_unavailable", fallback: false },
     { name: "malformed JSON", fetcher: async () => new Response("{", { status: 200 }), expected: "protocol_error", fallback: false },
   ]
   for (const item of cases) await t.test(item.name, async () => {
@@ -300,7 +301,7 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
     return Response.json({
       requestId: requestBody.requestId,
       interactionId: "brain-interaction-test",
-      message: { content: "Brain mock response", providerUsed: "deterministic", modelUsed: "local" },
+      message: { content: "Brain mock response", providerUsed: "openai", modelUsed: "test-model" },
     })
   }
 
@@ -315,6 +316,27 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
   assert.equal(payload.backend, "shadowcore")
   assert.equal(payload.content, "Brain mock response")
   assert.equal(payload.interactionId, "brain-interaction-test")
+})
+
+test("Training Centre Brain action adds a server-generated request ID", async () => {
+  configureRouteEnvironment()
+  process.env.FX1_ACCOUNT_ID = `fx1_${"c".repeat(64)}`
+  process.env.FX1_DEVICE_ID = "test-device"
+  process.env.FX1_DEVICE_TOKEN = "synthetic-device-token"
+  let body: Record<string, unknown> | undefined
+  globalThis.fetch = async (_input, init) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    return Response.json({ requestId: body.requestId, message: { content: "test" } })
+  }
+  const response = await postLearningAction(new NextRequest("https://white-hacker.example.test/api/learning", {
+    method: "POST",
+    headers: { cookie: validAdminCookie(), origin: "https://white-hacker.example.test", "content-type": "application/json" },
+    body: JSON.stringify({ action: "brain-query", prompt: "synthetic request" }),
+  }))
+  assert.equal(response.status, 200)
+  assert.match(String(body?.requestId), /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.equal(body?.accountId, process.env.FX1_ACCOUNT_ID)
+  assert.equal(body?.prompt, "synthetic request")
 })
 
 test("automatic AI chat does not fall back to a provider on SHADOWCORE permission denial", async () => {
@@ -339,10 +361,10 @@ test("automatic AI chat does not fall back to a provider on SHADOWCORE permissio
   assert.match(String(payload.error), /authorization failed/i)
 })
 
-test("automatic AI chat falls back only for explicit unavailable Brain outcomes", async (t) => {
+test("automatic AI chat does not fall back when configured Brain is unavailable", async (t) => {
   const cases = [
     [400, false], [401, false], [403, false], [404, false], [429, false],
-    [500, false], [502, false], [503, true], [504, true],
+    [500, false], [502, false], [503, false], [504, false],
   ] as const
   for (const [status, fallbackAllowed] of cases) await t.test(`HTTP ${status}`, async () => {
     configureRouteEnvironment()
@@ -362,8 +384,8 @@ test("automatic AI chat falls back only for explicit unavailable Brain outcomes"
     }))
     const result = await response.json() as Record<string, unknown>
     assert.equal(callCount, fallbackAllowed ? 2 : 1, JSON.stringify({ status: response.status, result }))
-    assert.equal(response.status, fallbackAllowed ? 200 : status === 429 ? 429 : 502)
-    assert.equal(result.backend, fallbackAllowed ? "white-hacker-provider" : undefined)
+    assert.equal(response.status, status === 429 ? 429 : 502)
+    assert.equal(result.backend, undefined)
   })
 })
 

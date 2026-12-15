@@ -13,12 +13,14 @@ type LearningRecord = {
   version: number
   sourceSha256: string
   createdAt: string
+  updatedAt: string
 }
 
 type Snapshot = {
   records: LearningRecord[]
   devices: Array<{ deviceId: string; label: string; lastSeenAt: string | null; revokedAt: string | null }>
   events: Array<{ eventId: string; action: string; detail: Record<string, unknown>; createdAt: string }>
+  interactions: Array<{ interactionId: string; prompt: string; answer: string; provider: string; model: string; createdAt: string }>
   metrics: Record<string, number>
 }
 
@@ -39,6 +41,12 @@ export function LearningCentre() {
   const [supersedesId, setSupersedesId] = useState("")
   const [brainPrompt, setBrainPrompt] = useState("")
   const [brainAnswer, setBrainAnswer] = useState("")
+  const [knowledgeSearch, setKnowledgeSearch] = useState("")
+
+  const visibleRecords = (snapshot?.records ?? []).filter((record) =>
+    `${record.title} ${record.content} ${record.sourceName} ${record.kind} ${record.status}`
+      .toLocaleLowerCase().includes(knowledgeSearch.trim().toLocaleLowerCase()),
+  )
 
   async function load() {
     try {
@@ -330,13 +338,17 @@ export function LearningCentre() {
           <h3 className="text-sm font-semibold text-white">Knowledge review</h3>
           <button type="button" onClick={() => void load()} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300">Refresh</button>
         </div>
+        <label className="mt-3 block text-xs text-slate-400">Search stored learning
+          <input value={knowledgeSearch} onChange={(event) => setKnowledgeSearch(event.target.value)} placeholder="Search titles, content, source, status" className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-3 text-sm text-white" />
+        </label>
         <div className="mt-4 space-y-3">
-          {snapshot?.records.map((record) => (
+          {visibleRecords.map((record) => (
             <article key={record.recordId} className="rounded-xl border border-white/10 p-4">
               <div className="flex flex-wrap justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium text-slate-100">{record.title}</p>
                   <p className="mt-1 text-xs text-slate-500">{record.status} · {record.kind} · v{record.version} · confidence {record.confidence}</p>
+                  <p className="mt-1 text-[10px] text-slate-600">Updated {new Date(record.updatedAt).toLocaleString()}</p>
                   <p className="mt-1 break-all text-[10px] text-slate-600">sha256 {record.sourceSha256}</p>
                 </div>
                 {record.status === "proposed" && (
@@ -349,7 +361,7 @@ export function LearningCentre() {
               <p className="mt-3 max-h-28 overflow-auto whitespace-pre-wrap text-xs leading-5 text-slate-300">{record.content}</p>
             </article>
           ))}
-          {!snapshot?.records.length && <p className="text-xs text-slate-500">No learning records yet.</p>}
+          {!visibleRecords.length && <p className="text-xs text-slate-500">{knowledgeSearch ? "No matching learning records." : "No learning records yet."}</p>}
         </div>
       </section>
 
@@ -374,6 +386,14 @@ export function LearningCentre() {
         <article className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
           <h3 className="text-sm font-semibold text-white">Learning history</h3>
           <div className="mt-4 max-h-64 space-y-2 overflow-auto">
+            {snapshot?.interactions.map((interaction) => (
+              <div key={interaction.interactionId} className="rounded-lg border border-cyan-300/10 px-3 py-2">
+                <p className="text-[10px] uppercase tracking-wide text-cyan-200">Conversation · {interaction.provider}/{interaction.model}</p>
+                <p className="mt-1 text-xs text-slate-300">You: {interaction.prompt}</p>
+                <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-xs text-slate-400">FX1: {interaction.answer}</p>
+                <p className="mt-1 text-[10px] text-slate-600">{new Date(interaction.createdAt).toLocaleString()}</p>
+              </div>
+            ))}
             {snapshot?.events.map((event) => (
               <div key={event.eventId} className="rounded-lg border border-white/[0.07] px-3 py-2">
                 <p className="text-xs text-slate-300">{event.action}</p>

@@ -251,7 +251,9 @@ function hasAnyServiceConfiguration(env: ClientEnvironment): boolean {
 }
 
 export function isShadowcoreFallbackAllowed(result: ShadowcoreEndpointResult): boolean {
-  return result.state === "not_configured" || result.state === "service_unavailable"
+  // A configured central Brain is authoritative. Transport failures must stay
+  // visible instead of silently routing private context to a separate provider.
+  return result.state === "not_configured"
 }
 
 function isVerificationResponse(payload: unknown, keyId: string): boolean {

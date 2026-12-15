@@ -115,7 +115,9 @@ export async function POST(request: NextRequest) {
     }, { status: result.status, headers: noStore })
   }
 
-  payload = learningPayload(body)
+  payload = learningPayload(action === "brain-query"
+    ? { ...body, requestId: randomUUID() }
+    : body)
   const result = await callShadowcoreLearning(endpoint, payload)
   if (result.state === "not_configured") {
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
