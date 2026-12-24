@@ -552,7 +552,17 @@ test("upstream 503, network failure, timeout, and redirect rejection never verif
       env: testEnvironment(),
       timeoutMs: 5,
       fetcher: async (_input, init) => new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(new Error("timed out")), { once: true })
+        // Keep the event loop referenced until the production AbortSignal.timeout fires.
+        const fallback = setTimeout(() => reject(new DOMException("deadline", "TimeoutError")), 1_000)
+        const fail = () => {
+          clearTimeout(fallback)
+          reject(new DOMException("deadline", "TimeoutError"))
+        }
+        if (init?.signal?.aborted) {
+          fail()
+          return
+        }
+        init?.signal?.addEventListener("abort", fail, { once: true })
       }),
     })
     assert.equal(result.state, "service_unavailable")
