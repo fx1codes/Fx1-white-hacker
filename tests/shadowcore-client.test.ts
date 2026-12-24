@@ -3,7 +3,8 @@ import { createHash, generateKeyPairSync, verify, type KeyObject } from "node:cr
 import test from "node:test"
 import { NextRequest } from "next/server.js"
 import "./support/auth-test-database.ts"
-import { ADMIN_COOKIE, ADMIN_EMAIL, createAdminSession } from "../lib/admin-session.ts"
+import { ADMIN_COOKIE, configuredAdminEmail, createAdminSession } from "../lib/admin-session.ts"
+import { OWNER_ASSERTION_HEADER, verifyOwnerSessionAssertion } from "../lib/owner-session-assertion.ts"
 import { POST as reviewLearningRecord } from "../app/api/learning/[recordId]/route.ts"
 import { POST as postAiChat } from "../app/api/ai/chat/route.ts"
 import {
@@ -36,6 +37,7 @@ const ENV_NAMES = [
   "SHADOWCORE_SERVICE_PRIVATE_KEY",
   "SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV",
   "FX1_SESSION_SECRET",
+  "FX1_ADMIN_EMAIL",
   "FX1_ACCOUNT_ID",
   "FX1_DEVICE_ID",
   "FX1_DEVICE_TOKEN",
@@ -43,6 +45,7 @@ const ENV_NAMES = [
 ] as const
 const originalEnv = new Map(ENV_NAMES.map((name) => [name, process.env[name]]))
 const originalFetch = globalThis.fetch
+const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString()
 
 function testEnvironment(): TestEnvironment {
   return {
@@ -60,6 +63,8 @@ function configureRouteEnvironment(): void {
   process.env.SHADOWCORE_SERVICE_PRIVATE_KEY = privateKeyPem
   delete process.env.SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV
   process.env.FX1_SESSION_SECRET = SESSION_SECRET
+  process.env.FX1_ADMIN_EMAIL = "owner@white-hacker.example.test"
+  process.env.FX1_ACCOUNT_ID = `fx1_${"b".repeat(64)}`
 }
 
 function verificationBody(keyId = SERVICE_KEY_ID): object {
@@ -69,6 +74,38 @@ function verificationBody(keyId = SERVICE_KEY_ID): object {
     keyId,
     permissions: ["service:verify", "service:status:read"],
   }
+}
+
+function heartVerificationBody(): object {
+  return {
+    authenticated: true,
+    serviceId: "white-hacker",
+    keyId: SERVICE_KEY_ID,
+    permissions: [
+      "service:verify",
+      "service:status:read",
+      "brain:query",
+      "learning:read",
+      "learning:write",
+      "learning:review",
+      "observations:write",
+      "feedback:write",
+      "devices:manage",
+    ],
+  }
+}
+
+function assertOwnerAssertion(headers: Headers, scope: "brain:query" | "learning:review") {
+  const token = headers.get(OWNER_ASSERTION_HEADER)
+  assert.ok(token, "owner assertion header is present")
+  const claims = verifyOwnerSessionAssertion(token, {
+    publicKeyPem,
+    expectedKeyId: SERVICE_KEY_ID,
+    expectedNonce: headers.get("x-fx1-nonce") ?? "",
+    requiredScope: scope,
+  })
+  assert.ok(claims, "owner assertion signature, nonce binding and scope verify")
+  return claims
 }
 
 function statusBody(checkedAt = new Date().toISOString()): object {
@@ -101,7 +138,9 @@ function adminRequest(options: {
 }
 
 async function validAdminCookie(): Promise<string> {
-  return `${ADMIN_COOKIE}=${await createAdminSession(ADMIN_EMAIL)}`
+  const email = configuredAdminEmail()
+  assert.ok(email, "test admin email is configured")
+  return `${ADMIN_COOKIE}=${await createAdminSession(email)}`
 }
 
 test.afterEach(() => {
@@ -266,20 +305,30 @@ test("Brain transport, timeout, malformed response, and configuration outcomes c
   })
 })
 
-test("automatic AI chat sends an Ed25519-signed Brain request and returns the correlated response", async () => {
+test("automatic AI chat verifies owner authorization with HEART then sends an Ed25519-signed Brain request", async () => {
   configureRouteEnvironment()
-  process.env.FX1_ACCOUNT_ID = `fx1_${"b".repeat(64)}`
   process.env.FX1_DEVICE_ID = "device-test"
   process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
-  let callCount = 0
+  let brainCalls = 0
+  let verifyCalls = 0
+  let ownerSessionRef: string | undefined
   globalThis.fetch = async (input, init) => {
-    callCount += 1
     const url = new URL(String(input))
+    const headers = new Headers(init?.headers)
+    if (url.pathname === "/api/integrations/white-hacker/v1/auth/verify") {
+      verifyCalls += 1
+      assert.equal(init?.method, "GET")
+      const claims = assertOwnerAssertion(headers, "brain:query")
+      ownerSessionRef = claims.sessionRef
+      return Response.json(heartVerificationBody())
+    }
+    brainCalls += 1
     assert.equal(url.pathname, "/api/integrations/white-hacker/v1/brain/query")
     assert.equal(init?.method, "POST")
     assert.equal(init?.credentials, "omit")
     assert.equal(init?.redirect, "error")
-    const headers = new Headers(init?.headers)
+    const claims = assertOwnerAssertion(headers, "brain:query")
+    assert.equal(claims.sessionRef, ownerSessionRef)
     const rawBody = Buffer.from(String(init?.body), "utf8")
     const requestBody = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>
     const canonical = canonicalizeShadowcoreRequest({
@@ -310,7 +359,8 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
     body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "summarize this" }] }),
   }))
   const payload = await response.json() as Record<string, unknown>
-  assert.equal(callCount, 1)
+  assert.equal(verifyCalls, 1)
+  assert.equal(brainCalls, 1)
   assert.equal(response.status, 200)
   assert.equal(payload.backend, "shadowcore")
   assert.equal(payload.content, "Brain mock response")
@@ -374,7 +424,13 @@ test("automatic AI chat rejects missing and mismatched Brain request IDs without
     process.env.FX1_DEVICE_TOKEN = "test-only-device-token"
     process.env.OPENAI_API_KEY = "must-not-be-used"
     let callCount = 0
-    globalThis.fetch = async () => {
+    let verifyCalls = 0
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith("/auth/verify")) {
+        verifyCalls += 1
+        return Response.json(heartVerificationBody())
+      }
       callCount += 1
       return Response.json({
         ...(correlation === "missing" ? {} : { requestId: "not-the-request" }),
@@ -386,6 +442,7 @@ test("automatic AI chat rejects missing and mismatched Brain request IDs without
       body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "query" }] }),
     }))
     assert.equal(response.status, 502)
+    assert.equal(verifyCalls, 1)
     assert.equal(callCount, 1)
     assert.match(String((await response.json() as Record<string, unknown>).error), /uncorrelated/i)
   })

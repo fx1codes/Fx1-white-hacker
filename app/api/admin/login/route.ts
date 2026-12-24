@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server.js"
 import {
   ADMIN_COOKIE,
   ADMIN_SESSION_SECONDS,
-  ADMIN_EMAIL,
+  configuredAdminEmail,
   REMEMBERED_DEVICE_COOKIE,
   REMEMBERED_DEVICE_SECONDS,
   authenticateAdmin,
@@ -69,7 +69,7 @@ export async function POST(request: NextRequest) {
   try {
     if (!(await checkAdminLoginThrottle())) {
       auditLogin("rate_limited")
-      await record(ADMIN_EMAIL, "login", "rate_limited")
+      await record(configuredAdminEmail(), "login", "rate_limited")
       return jsonResponse({ error: "Too many login attempts. Try again in one minute." }, 429)
     }
   } catch {
@@ -100,6 +100,12 @@ export async function POST(request: NextRequest) {
     return jsonResponse({ error: "Email or password is incorrect." }, 401)
   }
 
+  const ownerEmail = configuredAdminEmail()
+  if (!ownerEmail) {
+    auditLogin("unavailable")
+    return jsonResponse({ error: "Administrator sign-in is not configured on this server." }, 503)
+  }
+
   let session: string
   let remembered: { id: string; token: string } | null = null
   try {
@@ -107,13 +113,13 @@ export async function POST(request: NextRequest) {
     let sessionOptions: AdminSessionOptions = { userAgent }
     if (rememberDevice) {
       remembered = await createRememberedDevice({
-        email: ADMIN_EMAIL,
+        email: ownerEmail,
         label: describeUserAgent(userAgent),
         userAgent,
       })
       sessionOptions = { userAgent, deviceId: remembered.id }
     }
-    session = await createAdminSession(email, Date.now(), sessionOptions)
+    session = await createAdminSession(ownerEmail, Date.now(), sessionOptions)
   } catch {
     auditLogin("unavailable")
     return jsonResponse({ error: "Administrator sign-in is temporarily unavailable." }, 503)
@@ -121,7 +127,7 @@ export async function POST(request: NextRequest) {
 
   const response = NextResponse.json({
     authenticated: true,
-    email: email.trim().toLowerCase(),
+    email: ownerEmail,
     role: "admin",
     rememberedDevice: remembered !== null,
   })

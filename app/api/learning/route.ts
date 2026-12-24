@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server.js"
 import { randomBytes, randomUUID } from "node:crypto"
 import { isAdminRequestAuthenticated } from "../../../lib/admin-session.ts"
 import { getFx1AccountId } from "../../../lib/fx1-account.ts"
-import { callShadowcoreLearning } from "../../../lib/shadowcore-client.ts"
+import { authorizeOwnerHeartAccess } from "../../../lib/owner-heart-gate.ts"
+import { callShadowcoreLearning, ownerScopeForEndpoint } from "../../../lib/shadowcore-client.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 
@@ -49,7 +50,11 @@ export async function GET(request: NextRequest) {
   if (!process.env.FX1_DEVICE_ID?.trim() || !process.env.FX1_DEVICE_TOKEN?.trim()) {
     return NextResponse.json({ error: "This WHITE HACKER deployment is not registered as an FX1 device." }, { status: 503, headers: noStore })
   }
-  const result = await callShadowcoreLearning("learning/read", learningPayload({}))
+  const gate = await authorizeOwnerHeartAccess(request, "learning:read")
+  if (!gate.ok) {
+    return NextResponse.json({ error: gate.error }, { status: gate.status, headers: noStore })
+  }
+  const result = await callShadowcoreLearning("learning/read", learningPayload({}), { ownerSession: gate.ownerSession })
   if (result.state === "not_configured") {
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
   }
@@ -90,6 +95,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported learning action." }, { status: 400, headers: noStore })
   }
 
+  const requiredScope = ownerScopeForEndpoint(endpoint)
+  if (!requiredScope) {
+    return NextResponse.json({ error: "This learning action has no owner authorization scope." }, { status: 400, headers: noStore })
+  }
+  const gate = await authorizeOwnerHeartAccess(request, requiredScope)
+  if (!gate.ok) {
+    return NextResponse.json({ error: gate.error }, { status: gate.status, headers: noStore })
+  }
+
   if (action === "register-device") {
     const deviceId = randomUUID()
     const deviceToken = randomBytes(48).toString("base64url")
@@ -100,7 +114,7 @@ export async function POST(request: NextRequest) {
       deviceToken,
       label: typeof body.label === "string" ? body.label : "",
     }
-    const result = await callShadowcoreLearning(endpoint, payload)
+    const result = await callShadowcoreLearning(endpoint, payload, { ownerSession: gate.ownerSession })
     if (result.state === "not_configured") {
       return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
     }
@@ -116,7 +130,7 @@ export async function POST(request: NextRequest) {
   }
 
   payload = learningPayload(body)
-  const result = await callShadowcoreLearning(endpoint, payload)
+  const result = await callShadowcoreLearning(endpoint, payload, { ownerSession: gate.ownerSession })
   if (result.state === "not_configured") {
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
   }

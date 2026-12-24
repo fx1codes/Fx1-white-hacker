@@ -11,10 +11,19 @@ import {
   recordAuthEvent,
   revokeAdminSessionRecord,
   revokeRememberedDeviceById as revokeRememberedDeviceRecord,
+  revokeRememberedDeviceByTokenHash as revokeRememberedDeviceRecordByTokenHash,
   rotateRememberedDeviceToken,
 } from "./admin-auth-store.ts"
 
-export const ADMIN_EMAIL = (process.env.FX1_ADMIN_EMAIL || "fx1faucet@gmail.com").trim().toLowerCase()
+import { configuredAdminEmail } from "./admin-identity.ts"
+import {
+  propagateShadowcoreRevocations,
+  recordOwnerSessionRevocation,
+  recordRememberedDeviceRevocation,
+} from "./shadowcore-revocations.ts"
+
+export { configuredAdminEmail }
+
 export const ADMIN_COOKIE = "fx1_admin_session"
 export const REMEMBERED_DEVICE_COOKIE = "fx1_owner_device"
 // Owner sessions are rolling: they last a year and every visit, plus the dashboard keep-alive,
@@ -36,7 +45,9 @@ function configuredPassword(): { encodedHash?: string; legacyPassword?: string }
   const encodedHash = process.env.FX1_ADMIN_PASSWORD_HASH?.trim()
   const legacyPassword = process.env.FX1_ADMIN_PASSWORD
   if (encodedHash && SCRYPT_PATTERN.test(encodedHash)) return { encodedHash }
-  if (!encodedHash && legacyPassword && Buffer.byteLength(legacyPassword, "utf8") >= 16) {
+  // The plaintext migration path is development/test only and can never be enabled in production.
+  const legacyAllowed = process.env.NODE_ENV !== "production"
+  if (legacyAllowed && !encodedHash && legacyPassword && Buffer.byteLength(legacyPassword, "utf8") >= 16) {
     return { legacyPassword }
   }
   return null
@@ -48,7 +59,7 @@ function sessionSecret(): string | null {
 }
 
 export async function isAdminAuthConfigured(): Promise<boolean> {
-  return Boolean(configuredPassword() && sessionSecret() && (await isAuthStoreConfigured()))
+  return Boolean(configuredAdminEmail() && configuredPassword() && sessionSecret() && (await isAuthStoreConfigured()))
 }
 
 export function hashAdminPassword(password: string, salt = randomBytes(16)): string {
@@ -100,7 +111,7 @@ function readSignedPayload(token: string | undefined): SessionPayload | null {
     const decoded: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
     if (typeof decoded !== "object" || decoded === null) return null
     const candidate = decoded as Partial<SessionPayload>
-    if (candidate.sub !== ADMIN_EMAIL || candidate.role !== "admin" ||
+    if (candidate.sub !== configuredAdminEmail() || candidate.role !== "admin" ||
         typeof candidate.sid !== "string" || !SECRET_PATTERN.test(candidate.sid) ||
         typeof candidate.exp !== "number" || !Number.isSafeInteger(candidate.exp)) return null
     if (candidate.did !== undefined && (typeof candidate.did !== "string" || !UUID_PATTERN.test(candidate.did))) return null
@@ -125,7 +136,10 @@ export type AdminSessionOptions = {
 
 export async function createAdminSession(email: string, now = Date.now(), options: AdminSessionOptions = {}): Promise<string> {
   const normalizedEmail = email.trim().toLowerCase()
-  if (normalizedEmail !== ADMIN_EMAIL) throw new Error("Cannot create a session for an unconfigured administrator.")
+  const configuredEmail = configuredAdminEmail()
+  if (!configuredEmail || normalizedEmail !== configuredEmail) {
+    throw new Error("Cannot create a session for an unconfigured administrator.")
+  }
   const expiresAt = Math.floor(now / 1000) + ADMIN_SESSION_SECONDS
   const deviceId = options.deviceId && UUID_PATTERN.test(options.deviceId) ? options.deviceId : undefined
   const payload = Buffer.from(JSON.stringify({
@@ -205,12 +219,22 @@ export async function rollAdminSession(token: string | undefined, now = Date.now
 export async function revokeAdminSession(token: string | undefined, now = Date.now()): Promise<void> {
   const payload = readSignedPayload(token)
   if (!payload) return
-  await revokeAdminSessionRecord(sessionIdHash(payload.sid), Math.floor(now / 1000))
+  const hash = sessionIdHash(payload.sid)
+  const reference = hash.slice(0, 24)
+  await revokeAdminSessionRecord(hash, Math.floor(now / 1000))
+  await recordOwnerSessionRevocation({
+    sessionReference: reference,
+    deviceId: payload.did ?? null,
+    reason: "owner_session_revoked",
+    now,
+  }).catch(() => undefined)
+  await propagateShadowcoreRevocations({ now: () => now }).catch(() => undefined)
 }
 
 export function authenticateAdmin(email: string, password: string): boolean {
   const config = configuredPassword()
-  if (!config || email.trim().toLowerCase() !== ADMIN_EMAIL || password.length > 256) return false
+  const configuredEmail = configuredAdminEmail()
+  if (!config || !configuredEmail || email.trim().toLowerCase() !== configuredEmail || password.length > 256) return false
   return verifyPassword(password, config)
 }
 
@@ -280,24 +304,32 @@ export async function renewAdminSessionFromRememberedDevice(
   options: { now?: number; userAgent?: string | null } = {},
 ): Promise<{ sessionToken: string; deviceToken: string; deviceId: string; email: string; sessionExpiresAt: number } | null> {
   const now = options.now ?? Date.now()
+  const configuredEmail = configuredAdminEmail()
   const parsed = parseRememberedDeviceToken(token)
-  if (!parsed) return null
+  if (!configuredEmail || !parsed) return null
   try {
     const record = await findRememberedDeviceById(parsed.id)
-    if (!record || record.email !== ADMIN_EMAIL || record.revokedAt !== null) return null
+    if (!record || record.email !== configuredEmail || record.revokedAt !== null) return null
     if (Date.parse(record.expiresAt) <= now) return null
     const expected = Buffer.from(record.tokenHash, "hex")
     const supplied = Buffer.from(tokenHash(token as string), "hex")
     if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return null
 
     const rotatedToken = `${record.id}.${randomBytes(32).toString("base64url")}`
-    await rotateRememberedDeviceToken(record.id, tokenHash(rotatedToken), Math.floor(now / 1000))
-    const sessionToken = await createAdminSession(ADMIN_EMAIL, now, {
+    // Compare-and-swap rotation: only one concurrent renewal with this token can consume it.
+    const rotated = await rotateRememberedDeviceToken(
+      record.id,
+      record.tokenHash,
+      tokenHash(rotatedToken),
+      Math.floor(now / 1000),
+    )
+    if (!rotated) return null
+    const sessionToken = await createAdminSession(configuredEmail, now, {
       deviceId: record.id,
       userAgent: options.userAgent ?? record.userAgent,
     })
     await recordAuthEvent({
-      email: ADMIN_EMAIL,
+      email: configuredEmail,
       action: "session_renewed",
       outcome: "success",
       detail: { deviceId: record.id },
@@ -306,7 +338,7 @@ export async function renewAdminSessionFromRememberedDevice(
       sessionToken,
       deviceToken: rotatedToken,
       deviceId: record.id,
-      email: ADMIN_EMAIL,
+      email: configuredEmail,
       sessionExpiresAt: Math.floor(now / 1000) + ADMIN_SESSION_SECONDS,
     }
   } catch {
@@ -318,19 +350,25 @@ export async function revokeRememberedDeviceByToken(token: string | undefined, n
   const parsed = parseRememberedDeviceToken(token)
   if (!parsed) return false
   try {
-    const record = await findRememberedDeviceById(parsed.id)
-    if (!record) return false
-    const expected = Buffer.from(record.tokenHash, "hex")
-    const supplied = Buffer.from(tokenHash(token as string), "hex")
-    if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return false
-    const revoked = await revokeRememberedDeviceRecord(record.id, Math.floor(now / 1000))
+    // Compare-and-swap revocation prevents a stale token from revoking a rotated device.
+    const revoked = await revokeRememberedDeviceRecordByTokenHash(
+      parsed.id,
+      tokenHash(token as string),
+      Math.floor(now / 1000),
+    )
     if (revoked) {
       await recordAuthEvent({
-        email: ADMIN_EMAIL,
+        email: configuredAdminEmail(),
         action: "remembered_device_revoked",
         outcome: "success",
-        detail: { deviceId: record.id, source: "token" },
+        detail: { deviceId: parsed.id, source: "token" },
       })
+      await recordRememberedDeviceRevocation({
+        deviceId: parsed.id,
+        reason: "remembered_device_revoked_by_token",
+        now,
+      }).catch(() => undefined)
+      await propagateShadowcoreRevocations({ now: () => now }).catch(() => undefined)
     }
     return revoked
   } catch {
@@ -343,11 +381,17 @@ export async function revokeRememberedDeviceById(id: string, now = Date.now()): 
   const revoked = await revokeRememberedDeviceRecord(id, Math.floor(now / 1000))
   if (revoked) {
     await recordAuthEvent({
-      email: ADMIN_EMAIL,
+      email: configuredAdminEmail(),
       action: "remembered_device_revoked",
       outcome: "success",
       detail: { deviceId: id, source: "administration" },
     })
+    await recordRememberedDeviceRevocation({
+      deviceId: id,
+      reason: "remembered_device_revoked_by_owner",
+      now,
+    }).catch(() => undefined)
+    await propagateShadowcoreRevocations({ now: () => now }).catch(() => undefined)
   }
   return revoked
 }

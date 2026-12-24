@@ -51,7 +51,7 @@ Responses:
 Each attempt increments the challenge counter before the code is compared, so brute force is bounded by the attempt cap and the expiry, both enforced in the database.
 
 3. **Owner authorises** the paired device with a permission profile in Device management. The approval is stored with `authorization_source = 'owner_local'` and `heart_authorization = 'not_available'` and shown in the UI as *Local owner approval · HEART: not available*.
-4. **Owner revokes** at any time. Revocation also consumes pending pairing challenges.
+4. **Owner revokes** at any time. Revocation also consumes pending pairing challenges and queues a signed revocation event for SHADOWCORE HEART (`fx1_shadowcore_revocations`), retried until the SHADOWCORE revocation contract endpoint is deployed.
 
 ## Honest limits
 

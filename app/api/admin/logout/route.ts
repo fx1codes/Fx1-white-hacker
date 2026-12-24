@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import {
   ADMIN_COOKIE,
-  ADMIN_EMAIL,
+  configuredAdminEmail,
   REMEMBERED_DEVICE_COOKIE,
   getAdminSessionToken,
   getRememberedDeviceToken,
@@ -31,7 +31,7 @@ export async function POST(request: NextRequest) {
   try {
     await revokeAdminSession(getAdminSessionToken(request))
     await revokeRememberedDeviceByToken(getRememberedDeviceToken(request))
-    await recordAuthEvent({ email: ADMIN_EMAIL, action: "logout", outcome: "success" }).catch(() => undefined)
+    await recordAuthEvent({ email: configuredAdminEmail(), action: "logout", outcome: "success" }).catch(() => undefined)
   } catch {
     return NextResponse.json({ error: "Administrator sign-out is temporarily unavailable." }, {
       status: 503,

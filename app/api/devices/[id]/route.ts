@@ -7,6 +7,7 @@ import {
   renameDevice,
   revokeDevice,
 } from "../../../../lib/workstation-store.ts"
+import { propagateShadowcoreRevocations, recordDeviceRevocation } from "../../../../lib/shadowcore-revocations.ts"
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -52,6 +53,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       const result = await revokeDevice(auth.owner.email, id)
       if (!result.ok) return json({ error: result.error }, result.status ?? 400)
       await recordAuditEvent({ actor: auth.owner.email, category: "device", action: "device_revoked", target: id, outcome: "success" }).catch(() => undefined)
+      await recordDeviceRevocation({ deviceId: id, reason: "owner_revoked_device" }).catch(() => undefined)
+      await propagateShadowcoreRevocations().catch(() => undefined)
       return json({ device: result.device })
     }
     return json({ error: "Unsupported device action." }, 400)

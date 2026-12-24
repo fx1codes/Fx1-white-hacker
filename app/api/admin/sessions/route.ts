@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import {
-  ADMIN_EMAIL,
+  configuredAdminEmail,
   getAdminSessionDetails,
   getAdminSessionToken,
   isAdminRequestAuthenticated,
@@ -14,6 +14,7 @@ import {
   revokeAdminSessionsByReference,
   revokeOtherAdminSessions,
 } from "../../../../lib/admin-auth-store.ts"
+import { propagateShadowcoreRevocations, recordOwnerSessionRevocation } from "../../../../lib/shadowcore-revocations.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 
@@ -23,11 +24,11 @@ function sameOrigin(request: NextRequest): boolean {
   try { return new URL(origin).origin === request.nextUrl.origin } catch { return false }
 }
 
-async function snapshot() {
+async function snapshot(ownerEmail: string) {
   const nowSeconds = Math.floor(Date.now() / 1000)
   const [sessions, devices, events] = await Promise.all([
-    listAdminSessions(ADMIN_EMAIL, nowSeconds),
-    listRememberedDevices(ADMIN_EMAIL),
+    listAdminSessions(ownerEmail, nowSeconds),
+    listRememberedDevices(ownerEmail),
     listAuthEvents(25),
   ])
   return {
@@ -51,9 +52,13 @@ export async function GET(request: NextRequest) {
   if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
+  const ownerEmail = configuredAdminEmail()
+  if (!ownerEmail) {
+    return NextResponse.json({ error: "Administrator identity is not configured." }, { status: 503, headers: noStore })
+  }
   const current = await getAdminSessionDetails(getAdminSessionToken(request))
   try {
-    const data = await snapshot()
+    const data = await snapshot(ownerEmail)
     return NextResponse.json({ ...data, currentReference: current?.reference ?? null }, { headers: noStore })
   } catch {
     return NextResponse.json({ error: "Session records are temporarily unavailable." }, { status: 503, headers: noStore })
@@ -77,6 +82,10 @@ export async function POST(request: NextRequest) {
 
   const action = typeof body.action === "string" ? body.action : ""
   const nowSeconds = Math.floor(Date.now() / 1000)
+  const ownerEmail = configuredAdminEmail()
+  if (!ownerEmail) {
+    return NextResponse.json({ error: "Administrator identity is not configured." }, { status: 503, headers: noStore })
+  }
   const current = await getAdminSessionDetails(getAdminSessionToken(request))
 
   try {
@@ -85,12 +94,18 @@ export async function POST(request: NextRequest) {
       if (current && reference === current.reference) {
         return NextResponse.json({ error: "Use sign out to end the current session." }, { status: 400, headers: noStore })
       }
-      const revoked = await revokeAdminSessionsByReference(ADMIN_EMAIL, reference, nowSeconds)
-      await recordAuthEvent({ email: ADMIN_EMAIL, action: "session_revoked", outcome: revoked ? "success" : "not_found", detail: { reference } })
+      const revoked = await revokeAdminSessionsByReference(ownerEmail, reference, nowSeconds)
+      await recordAuthEvent({ email: ownerEmail, action: "session_revoked", outcome: revoked ? "success" : "not_found", detail: { reference } })
       if (!revoked) return NextResponse.json({ error: "Session not found." }, { status: 404, headers: noStore })
+      await recordOwnerSessionRevocation({ sessionReference: reference, reason: "administration_revoked", now: nowSeconds * 1000 }).catch(() => undefined)
+      await propagateShadowcoreRevocations({ now: () => nowSeconds * 1000 }).catch(() => undefined)
     } else if (action === "revoke-other-sessions") {
-      const count = await revokeOtherAdminSessions(ADMIN_EMAIL, current?.reference ?? null, nowSeconds)
-      await recordAuthEvent({ email: ADMIN_EMAIL, action: "other_sessions_revoked", outcome: "success", detail: { count } })
+      const references = await revokeOtherAdminSessions(ownerEmail, current?.reference ?? null, nowSeconds)
+      await recordAuthEvent({ email: ownerEmail, action: "other_sessions_revoked", outcome: "success", detail: { count: references.length } })
+      for (const reference of references) {
+        await recordOwnerSessionRevocation({ sessionReference: reference, reason: "administration_revoked_other_sessions", now: nowSeconds * 1000 }).catch(() => undefined)
+      }
+      await propagateShadowcoreRevocations({ now: () => nowSeconds * 1000 }).catch(() => undefined)
     } else if (action === "revoke-remembered-device") {
       const id = typeof body.id === "string" ? body.id : ""
       const revoked = await revokeRememberedDeviceById(id)
@@ -98,7 +113,7 @@ export async function POST(request: NextRequest) {
     } else {
       return NextResponse.json({ error: "Unsupported session action." }, { status: 400, headers: noStore })
     }
-    return NextResponse.json({ ...(await snapshot()), currentReference: current?.reference ?? null }, { headers: noStore })
+    return NextResponse.json({ ...(await snapshot(ownerEmail)), currentReference: current?.reference ?? null }, { headers: noStore })
   } catch {
     return NextResponse.json({ error: "Session records are temporarily unavailable." }, { status: 503, headers: noStore })
   }

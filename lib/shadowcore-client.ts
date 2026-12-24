@@ -1,4 +1,12 @@
 import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from "node:crypto"
+import {
+  OWNER_ASSERTION_HEADER,
+  OWNER_SESSION_REVOCATION_PATH,
+  createOwnerSessionAssertion,
+  type OwnerSessionAssertionClaims,
+  type OwnerSessionContext,
+  type OwnerSessionScope,
+} from "./owner-session-assertion.ts"
 
 const SERVICE_ID = "white-hacker"
 const VERIFY_PATH = "/api/integrations/white-hacker/v1/auth/verify"
@@ -29,13 +37,16 @@ type ClientEnvironment = {
   SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV?: string
 }
 
-type ClientOptions = {
+export type ClientOptions = {
   env?: ClientEnvironment
   fetcher?: typeof fetch
   now?: () => number
   nonceFactory?: () => string
   timeoutMs?: number
   onTiming?: (phase: "signature_generation", durationMs: number) => void
+  /** Verified WHITE HACKER owner session to propagate as a signed short-lived assertion. */
+  ownerSession?: OwnerSessionContext
+  onOwnerAssertion?: (claims: OwnerSessionAssertionClaims) => void
 }
 
 type ClientConfiguration = {
@@ -70,6 +81,22 @@ export type LearningEndpoint =
   | "learning/feedback"
   | "learning/records/review"
   | "brain/query"
+
+const OWNER_SCOPE_BY_ENDPOINT: Record<LearningEndpoint, OwnerSessionScope | null> = {
+  "learning/status": null,
+  "learning/read": "learning:read",
+  "learning/devices/register": "devices:manage",
+  "learning/devices/revoke": "devices:manage",
+  "learning/records/lesson": "learning:write",
+  "learning/observations": "observations:write",
+  "learning/feedback": "feedback:write",
+  "learning/records/review": "learning:review",
+  "brain/query": "brain:query",
+}
+
+export function ownerScopeForEndpoint(endpoint: LearningEndpoint): OwnerSessionScope | null {
+  return OWNER_SCOPE_BY_ENDPOINT[endpoint]
+}
 
 const LEARNING_PATHS: Record<LearningEndpoint, string> = {
   "learning/status": "/api/integrations/white-hacker/v1/learning/status",
@@ -181,12 +208,16 @@ function createRequestHeaders(
   }
 }
 
+type RequestOptions = Required<Pick<ClientOptions, "fetcher" | "now" | "nonceFactory" | "timeoutMs">> &
+  Pick<ClientOptions, "onTiming" | "env" | "ownerSession" | "onOwnerAssertion">
+
 async function requestEndpoint(
   config: ClientConfiguration,
   path: string,
-  options: Required<Pick<ClientOptions, "fetcher" | "now" | "nonceFactory" | "timeoutMs">> & Pick<ClientOptions, "onTiming">,
+  options: RequestOptions,
   method = "GET",
   payload?: Record<string, unknown>,
+  ownerScope?: OwnerSessionScope | null,
 ): Promise<EndpointResponse> {
   let body: string | undefined
   let headers: Record<string, string> | null
@@ -196,7 +227,30 @@ async function requestEndpoint(
     const nonce = options.nonceFactory()
     body = payload === undefined ? undefined : JSON.stringify(payload)
     const rawBody = Buffer.from(body ?? "", "utf8")
+    let ownerAssertion: string | undefined
+    if (options.ownerSession) {
+      // Owner assertions are bound to the exact service request nonce; a privileged
+      // call without a permitted owner scope cannot be signed.
+      if (!ownerScope) return { state: "configuration_error" }
+      const assertion = createOwnerSessionAssertion(
+        {
+          ...options.ownerSession,
+          scopes: [ownerScope],
+          requestNonce: nonce,
+          now: options.now(),
+        },
+        { env: (options.env ?? process.env) as Record<string, string | undefined> },
+      )
+      if (!assertion) return { state: "configuration_error" }
+      ownerAssertion = assertion.token
+      try {
+        options.onOwnerAssertion?.(assertion.claims)
+      } catch {
+        // Optional observers cannot affect request signing.
+      }
+    }
     headers = createRequestHeaders(config, method, path, timestamp, nonce, rawBody, options.onTiming)
+    if (headers && ownerAssertion) headers[OWNER_ASSERTION_HEADER] = ownerAssertion
     target = new URL(path, config.origin)
   } catch {
     return { state: "configuration_error" }
@@ -282,6 +336,7 @@ export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promis
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
+    env,
   }
 
   const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions)
@@ -403,6 +458,7 @@ export async function diagnoseShadowcore(options: ClientOptions = {}): Promise<S
     onTiming: (phase: "signature_generation", durationMs: number) => {
       if (phase === "signature_generation") timing.value = Math.round(durationMs * 100) / 100
     },
+    env,
   }
 
   const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions)
@@ -465,6 +521,9 @@ export async function callShadowcoreLearning(
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
+    env,
+    ownerSession: OWNER_SCOPE_BY_ENDPOINT[endpoint] ? options.ownerSession : undefined,
+    onOwnerAssertion: options.onOwnerAssertion,
   }
   const path = LEARNING_PATHS[endpoint]
   const resolvedPath = endpoint === "learning/records/review" && typeof payload?.recordId === "string"
@@ -476,5 +535,104 @@ export async function callShadowcoreLearning(
     requestOptions,
     endpoint === "learning/status" ? "GET" : "POST",
     endpoint === "learning/status" ? undefined : payload,
+    OWNER_SCOPE_BY_ENDPOINT[endpoint],
   )
+}
+
+export type ShadowcoreHeartAuthorizationResult =
+  | { state: "verified"; permission: OwnerSessionScope; permissions: string[] }
+  | {
+      state:
+        | "not_configured"
+        | "configuration_error"
+        | "authentication_failed"
+        | "permission_denied"
+        | "invalid_request"
+        | "endpoint_not_found"
+        | "rate_limited"
+        | "service_unavailable"
+        | "request_rejected"
+        | "upstream_error"
+        | "protocol_error"
+      permission: OwnerSessionScope
+    }
+
+/**
+ * Validates the WHITE HACKER service identity and required owner permission
+ * with SHADOWCORE HEART before a privileged call is attempted. When an owner
+ * session is supplied the signed, nonce-bound owner assertion is carried on
+ * the HEART verification request as well.
+ */
+export async function verifyShadowcoreHeartAuthorization(
+  permission: OwnerSessionScope,
+  options: ClientOptions = {},
+): Promise<ShadowcoreHeartAuthorizationResult> {
+  const env = options.env ?? process.env
+  const config = loadConfiguration(env)
+  if (!config) {
+    return { state: hasAnyServiceConfiguration(env) ? "configuration_error" : "not_configured", permission }
+  }
+  const requestOptions = {
+    fetcher: options.fetcher ?? globalThis.fetch,
+    now: options.now ?? Date.now,
+    nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: options.onTiming,
+    env,
+    ownerSession: options.ownerSession,
+    onOwnerAssertion: options.onOwnerAssertion,
+  }
+  const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions, "GET", undefined, permission)
+  if (verification.state !== "response") {
+    switch (verification.state) {
+      case "not_configured":
+      case "configuration_error":
+      case "authentication_failed":
+      case "permission_denied":
+      case "invalid_request":
+      case "endpoint_not_found":
+      case "rate_limited":
+      case "service_unavailable":
+      case "request_rejected":
+      case "upstream_error":
+      case "protocol_error":
+        return { state: verification.state, permission }
+      default:
+        return { state: "request_rejected", permission }
+    }
+  }
+  const payload = verification.payload
+  if (!isRecord(payload) || payload.authenticated !== true || payload.serviceId !== SERVICE_ID || payload.keyId !== config.keyId) {
+    return { state: "protocol_error", permission }
+  }
+  const permissions = Array.isArray(payload.permissions)
+    ? payload.permissions.filter((item): item is string => typeof item === "string")
+    : []
+  if (!permissions.includes("service:verify")) return { state: "permission_denied", permission }
+  if (!permissions.includes(permission)) return { state: "permission_denied", permission }
+  return { state: "verified", permission, permissions }
+}
+
+/**
+ * Propagates a revoked WHITE HACKER owner session or device to SHADOWCORE HEART.
+ * Requires the SHADOWCORE contract endpoint documented in docs/OWNER_SESSION_HEART_CONTRACT.md.
+ */
+export async function callShadowcoreOwnerRevocation(
+  payload: Record<string, unknown>,
+  options: ClientOptions = {},
+): Promise<ShadowcoreEndpointResult> {
+  const env = options.env ?? process.env
+  const config = loadConfiguration(env)
+  if (!config) return hasAnyServiceConfiguration(env)
+    ? { state: "configuration_error" }
+    : { state: "not_configured" }
+  const requestOptions = {
+    fetcher: options.fetcher ?? globalThis.fetch,
+    now: options.now ?? Date.now,
+    nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: options.onTiming,
+    env,
+  }
+  return requestEndpoint(config, OWNER_SESSION_REVOCATION_PATH, requestOptions, "POST", payload)
 }

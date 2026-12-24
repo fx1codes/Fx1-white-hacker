@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
-import { getFx1AccountId } from "../../../../lib/fx1-account.ts"
+import { authorizeOwnerHeartAccess } from "../../../../lib/owner-heart-gate.ts"
 import { callShadowcoreLearning } from "../../../../lib/shadowcore-client.ts"
 
 const noStore = { "Cache-Control": "no-store" }
@@ -40,14 +40,18 @@ export async function POST(
   if (decision !== "approve" && decision !== "reject") {
     return NextResponse.json({ error: "Review decision must be approve or reject." }, { status: 400, headers: noStore })
   }
+  const gate = await authorizeOwnerHeartAccess(request, "learning:review", { deviceId })
+  if (!gate.ok) {
+    return NextResponse.json({ error: gate.error }, { status: gate.status, headers: noStore })
+  }
   const { recordId } = await context.params
   const result = await callShadowcoreLearning("learning/records/review", {
-    accountId: getFx1AccountId(),
-    deviceId,
+    accountId: gate.ownerSession.accountId,
+    deviceId: gate.ownerSession.deviceId,
     deviceToken,
     decision,
     recordId,
-  })
+  }, { ownerSession: gate.ownerSession })
   if (result.state === "not_configured") {
     return NextResponse.json({ error: "SHADOWCORE integration is not configured." }, { status: 503, headers: noStore })
   }

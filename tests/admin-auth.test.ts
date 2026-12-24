@@ -35,12 +35,29 @@ test("only the configured admin email and password authenticate", () => {
   assert.equal(authenticateAdmin("fx1faucet@gmail.com", "wrong-password"), false)
 })
 
+test("administrator identity has no hardcoded email default", async () => {
+  const original = process.env.FX1_ADMIN_EMAIL
+  try {
+    delete process.env.FX1_ADMIN_EMAIL
+    assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), false)
+    assert.equal(await isAdminAuthConfigured(), false)
+    await assert.rejects(() => createAdminSession("fx1faucet@gmail.com"))
+    process.env.FX1_ADMIN_EMAIL = "not-an-email"
+    assert.equal(authenticateAdmin("not-an-email", testPassword), false)
+    assert.equal(await isAdminAuthConfigured(), false)
+  } finally {
+    process.env.FX1_ADMIN_EMAIL = original
+  }
+})
+
 test("scrypt verifiers use unique salts and legacy password configuration remains available during migration", () => {
   const first = hashAdminPassword(testPassword)
   const second = hashAdminPassword(testPassword)
   assert.notEqual(first, second)
   const savedHash = process.env.FX1_ADMIN_PASSWORD_HASH
+  const originalNodeEnv = process.env.NODE_ENV
   try {
+    Reflect.set(process.env, "NODE_ENV", "test")
     delete process.env.FX1_ADMIN_PASSWORD_HASH
     process.env.FX1_ADMIN_PASSWORD = testPassword
     assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), true)
@@ -49,7 +66,51 @@ test("scrypt verifiers use unique salts and legacy password configuration remain
   } finally {
     process.env.FX1_ADMIN_PASSWORD_HASH = savedHash
     delete process.env.FX1_ADMIN_PASSWORD
+    if (originalNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV")
+    else Reflect.set(process.env, "NODE_ENV", originalNodeEnv)
   }
+})
+
+test("legacy plaintext password path cannot be enabled in production", async () => {
+  const originalNodeEnv = process.env.NODE_ENV
+  const savedHash = process.env.FX1_ADMIN_PASSWORD_HASH
+  try {
+    Reflect.set(process.env, "NODE_ENV", "production")
+    delete process.env.FX1_ADMIN_PASSWORD_HASH
+    process.env.FX1_ADMIN_PASSWORD = testPassword
+    assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), false)
+    assert.equal(await isAdminAuthConfigured(), false)
+    assert.equal(await loginPost(new NextRequest("https://fx1.example/api/admin/login", {
+      method: "POST",
+      headers: { origin: "https://fx1.example", "content-type": "application/json" },
+      body: JSON.stringify({ email: "fx1faucet@gmail.com", password: testPassword }),
+    })).then((response) => response.status), 503)
+
+    process.env.FX1_ADMIN_PASSWORD_HASH = savedHash
+    delete process.env.FX1_ADMIN_PASSWORD
+    assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), true)
+    assert.equal(await isAdminAuthConfigured(), true)
+  } finally {
+    process.env.FX1_ADMIN_PASSWORD_HASH = savedHash
+    delete process.env.FX1_ADMIN_PASSWORD
+    if (originalNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV")
+    else Reflect.set(process.env, "NODE_ENV", originalNodeEnv)
+  }
+})
+
+test("concurrent remembered-device renewal rotates the token exactly once", async () => {
+  const issued = await createRememberedDevice({ email: "fx1faucet@gmail.com" })
+  const results = await Promise.all([
+    renewAdminSessionFromRememberedDevice(issued.token),
+    renewAdminSessionFromRememberedDevice(issued.token),
+  ])
+  const winners = results.filter((result): result is NonNullable<typeof result> => result !== null)
+  assert.equal(winners.length, 1)
+  const winner = winners[0]!
+  assert.notEqual(winner.deviceToken, issued.token)
+  assert.equal(await renewAdminSessionFromRememberedDevice(issued.token), null)
+  assert.equal(await revokeRememberedDeviceByToken(issued.token), false)
+  assert.equal(await revokeRememberedDeviceByToken(winner.deviceToken), true)
 })
 
 test("admin authentication requires a sufficiently long password, valid hash, auth store, and session secret", async () => {

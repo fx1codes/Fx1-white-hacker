@@ -7,12 +7,16 @@ WHITE HACKER is the only human entry point. SHADOWCORE (`https://github.com/Fx1c
 ```
 owner browser session (WHITE HACKER cookie)
   -> WHITE HACKER server (/api/shadowcore/diagnostics, /api/ai/chat, /api/learning)
-  -> Ed25519 signed service request  (FX1-SERVICE-REQUEST-V1)
-  -> SHADOWCORE HEART service validation (auth/verify)
+  -> SHADOWCORE HEART verification (auth/verify: service identity + required owner scope)
+  -> Ed25519 signed service request (FX1-SERVICE-REQUEST-V1)
+     + short-lived, nonce-bound owner-session assertion (X-FX1-Owner-Assertion, FX1-OWNER-SESSION-V1)
+  -> SHADOWCORE HEART validation (service auth + owner assertion when supported)
   -> independent authorisation per endpoint permission
   -> BRAIN reasoning / MIND approved retrieval
   -> signed response back to WHITE HACKER
 ```
+
+The owner-session assertion format, scopes, mapping and revocation propagation endpoint are specified in [`OWNER_SESSION_HEART_CONTRACT.md`](OWNER_SESSION_HEART_CONTRACT.md).
 
 The private signing key and all service credentials stay in the WHITE HACKER server runtime. Browser requests never carry them, and responses never include signatures or keys.
 
@@ -56,7 +60,7 @@ Each request uses a fresh nonce and a 3-second deadline. Redirects are rejected.
 - Provider lists, readiness and spending limits inside SHADOWCORE.
 - SENTINEL alerts and telemetry: no signed endpoint exists yet; the SENTINEL workspace reports "feed not connected" and only lists local security signals.
 - Per-device HEART authorisation for personal devices: approvals are recorded as local owner decisions and labelled `HEART: not available`.
-- Short-lived per-owner assertions: privileged calls use the signed WHITE HACKER service identity only.
+- SHADOWCORE-side owner assertion enforcement and the revocation endpoint: WHITE HACKER issues `FX1-OWNER-SESSION-V1` assertions on privileged calls and queues revocations, but the current SHADOWCORE branch (`feature/shared-ai-engine-white-hacker`, `5be026f`) does not consume the assertion or expose `POST /api/integrations/white-hacker/v1/owner/session/revocations` yet. The portal marks the revocation capability as not exposed and reports queue status.
 
 ## Connection portal
 

@@ -21,6 +21,13 @@ type Diagnostics = {
   learning: { state: CheckState; storage: string | null }
   capabilities: ReadonlyArray<{ id: string; label: string; endpoint: string; permission: string; exposed: boolean; note: string }>
   history: Array<{ id: number; createdAt: string; state: string; verifyState: string | null; statusState: string | null; learningState: string | null; durationMs: number | null }>
+  ownerAuthorization?: {
+    assertionVersion: string
+    heartVerification: string
+    identityMapping: { accountId: string | null; accountSource: string; deviceConfigured: boolean }
+    revocations: { total: number; pending: number; delivered: number; failed: number; lastError: string | null }
+    lastRevocationFlush: { state: string; attempted: number; deliveredThisRun: number }
+  }
 }
 
 type Deployment = {
@@ -108,7 +115,14 @@ export function SettingsIntegrations() {
               <KeyValue label="Status timestamp">{data.status.checkedAt ? formatDate(data.status.checkedAt) : "—"}</KeyValue>
               <KeyValue label="Learning storage">{data.learning.storage ?? "—"}</KeyValue>
               <KeyValue label="FX1 device credential">{data.deviceCredentialsConfigured ? "configured" : "not configured"}</KeyValue>
+              <KeyValue label="Owner assertion">{data.ownerAuthorization ? `${data.ownerAuthorization.assertionVersion} · mapping ${data.ownerAuthorization.identityMapping.accountSource}` : "—"}</KeyValue>
+              <KeyValue label="Owner revocations">{data.ownerAuthorization ? `${data.ownerAuthorization.revocations.pending} pending · ${data.ownerAuthorization.revocations.delivered} delivered · ${data.ownerAuthorization.revocations.failed} failed` : "—"}</KeyValue>
             </dl>
+            {data.ownerAuthorization ? (
+              <p className="text-[11px] leading-5 text-muted">
+                Owner assertions are signed per privileged request after HEART verification ({data.ownerAuthorization.heartVerification}). Revocation propagation flush: {data.ownerAuthorization.lastRevocationFlush.state} ({data.ownerAuthorization.lastRevocationFlush.deliveredThisRun} delivered this run).{data.ownerAuthorization.revocations.lastError ? ` Last queue error: ${data.ownerAuthorization.revocations.lastError}.` : ""}
+              </p>
+            ) : null}
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="rounded-xl border border-line bg-surface-raised/50 p-3 text-xs leading-5 text-muted">

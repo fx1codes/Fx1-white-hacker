@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { mkdirSync, chmodSync } from "node:fs"
 import path from "node:path"
@@ -118,6 +119,22 @@ function sqlite(): SqliteDatabase {
       action TEXT NOT NULL,
       outcome TEXT NOT NULL,
       detail TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS fx1_shadowcore_revocations_sqlite (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      subject_type TEXT NOT NULL,
+      session_ref TEXT,
+      device_id TEXT,
+      account_id TEXT,
+      reason TEXT NOT NULL,
+      revoked_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at INTEGER,
+      last_error TEXT,
+      delivered_at INTEGER
     );
   `)
   for (const column of ["device_id TEXT", "created_at INTEGER", "last_seen_at INTEGER", "user_agent TEXT"]) {
@@ -399,18 +416,51 @@ export async function findRememberedDeviceById(id: string): Promise<RememberedDe
   }
 }
 
-export async function rotateRememberedDeviceToken(id: string, tokenHash: string, nowSeconds: number): Promise<void> {
+export async function rotateRememberedDeviceToken(
+  id: string,
+  expectedTokenHash: string,
+  nextTokenHash: string,
+  nowSeconds: number,
+): Promise<boolean> {
   if (usesSqlite()) {
-    sqlite().prepare(
-      "UPDATE fx1_remembered_devices_sqlite SET token_hash = ?, last_used_at = ? WHERE id = ? AND revoked_at IS NULL",
-    ).run(tokenHash, nowSeconds, id)
-    return
+    const result = sqlite().prepare(`
+      UPDATE fx1_remembered_devices_sqlite
+      SET token_hash = ?, last_used_at = ?
+      WHERE id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+    `).run(nextTokenHash, nowSeconds, id, expectedTokenHash, nowSeconds)
+    return result.changes > 0
   }
   const sql = await pg()
-  await sql.query(
-    "UPDATE fx1_remembered_devices SET token_hash = $1, last_used_at = to_timestamp($2) WHERE id = $3 AND revoked_at IS NULL",
-    [tokenHash, nowSeconds, id],
+  const rows = await sql.query(
+    `UPDATE fx1_remembered_devices
+     SET token_hash = $1, last_used_at = to_timestamp($2)
+     WHERE id = $3 AND token_hash = $4 AND revoked_at IS NULL AND expires_at > to_timestamp($2)
+     RETURNING id`,
+    [nextTokenHash, nowSeconds, id, expectedTokenHash],
   )
+  return rows.length > 0
+}
+
+export async function revokeRememberedDeviceByTokenHash(
+  id: string,
+  expectedTokenHash: string,
+  nowSeconds: number,
+): Promise<boolean> {
+  if (usesSqlite()) {
+    const result = sqlite().prepare(`
+      UPDATE fx1_remembered_devices_sqlite SET revoked_at = ?
+      WHERE id = ? AND token_hash = ? AND revoked_at IS NULL
+    `).run(nowSeconds, id, expectedTokenHash)
+    return result.changes > 0
+  }
+  const sql = await pg()
+  const rows = await sql.query(
+    `UPDATE fx1_remembered_devices SET revoked_at = to_timestamp($1)
+     WHERE id = $2 AND token_hash = $3 AND revoked_at IS NULL
+     RETURNING id`,
+    [nowSeconds, id, expectedTokenHash],
+  )
+  return rows.length > 0
 }
 
 export async function revokeRememberedDeviceById(id: string, nowSeconds: number): Promise<boolean> {
@@ -521,34 +571,203 @@ export async function revokeAdminSessionsByReference(email: string, reference: s
   return rows.length > 0
 }
 
-export async function revokeOtherAdminSessions(email: string, keepSessionReference: string | null, nowSeconds: number): Promise<number> {
+export async function revokeOtherAdminSessions(email: string, keepSessionReference: string | null, nowSeconds: number): Promise<string[]> {
   if (usesSqlite()) {
-    const result = keepSessionReference
-      ? sqlite().prepare(`
-          UPDATE admin_sessions SET revoked_at = ?
+    const db = sqlite()
+    const rows = keepSessionReference
+      ? db.prepare(`
+          SELECT substr(session_id_hash, 1, 24) AS reference FROM admin_sessions
           WHERE email = ? AND revoked_at IS NULL AND expires_at > ? AND substr(session_id_hash, 1, 24) <> ?
-        `).run(nowSeconds, email, nowSeconds, keepSessionReference)
-      : sqlite().prepare(`
-          UPDATE admin_sessions SET revoked_at = ?
+        `).all(email, nowSeconds, keepSessionReference) as Array<Record<string, unknown>>
+      : db.prepare(`
+          SELECT substr(session_id_hash, 1, 24) AS reference FROM admin_sessions
           WHERE email = ? AND revoked_at IS NULL AND expires_at > ?
-        `).run(nowSeconds, email, nowSeconds)
-    return result.changes
+        `).all(email, nowSeconds) as Array<Record<string, unknown>>
+    if (keepSessionReference) {
+      db.prepare(`
+        UPDATE admin_sessions SET revoked_at = ?
+        WHERE email = ? AND revoked_at IS NULL AND expires_at > ? AND substr(session_id_hash, 1, 24) <> ?
+      `).run(nowSeconds, email, nowSeconds, keepSessionReference)
+    } else {
+      db.prepare(`
+        UPDATE admin_sessions SET revoked_at = ?
+        WHERE email = ? AND revoked_at IS NULL AND expires_at > ?
+      `).run(nowSeconds, email, nowSeconds)
+    }
+    return rows.map((row) => String(row.reference))
   }
   const sql = await pg()
   const rows = keepSessionReference
     ? await sql.query(
         `UPDATE fx1_owner_sessions SET revoked_at = to_timestamp($1)
          WHERE email = $2 AND revoked_at IS NULL AND expires_at > to_timestamp($1) AND left(session_id_hash, 24) <> $3
-         RETURNING session_id_hash`,
+         RETURNING left(session_id_hash, 24) AS reference`,
         [nowSeconds, email, keepSessionReference],
       )
     : await sql.query(
         `UPDATE fx1_owner_sessions SET revoked_at = to_timestamp($1)
          WHERE email = $2 AND revoked_at IS NULL AND expires_at > to_timestamp($1)
-         RETURNING session_id_hash`,
+         RETURNING left(session_id_hash, 24) AS reference`,
         [nowSeconds, email],
       )
-  return rows.length
+  return (rows as Array<Record<string, unknown>>).map((row) => String(row.reference))
+}
+
+export type ShadowcoreRevocationRecord = {
+  id: string
+  idempotencyKey: string
+  createdAt: string
+  subjectType: "owner_session" | "remembered_device" | "device"
+  sessionRef: string | null
+  deviceId: string | null
+  accountId: string | null
+  reason: string
+  revokedAt: string
+  status: "pending" | "delivered" | "failed"
+  attempts: number
+  lastAttemptAt: string | null
+  lastError: string | null
+  deliveredAt: string | null
+}
+
+function mapShadowcoreRevocation(row: Record<string, unknown>, seconds = false): ShadowcoreRevocationRecord {
+  const toIso = seconds ? isoSeconds : iso
+  const toIsoOrNull = seconds ? isoSecondsOrNull : isoOrNull
+  return {
+    id: String(row.id),
+    idempotencyKey: String(row.idempotency_key),
+    createdAt: toIso(row.created_at),
+    subjectType: String(row.subject_type) as ShadowcoreRevocationRecord["subjectType"],
+    sessionRef: row.session_ref === null || row.session_ref === undefined ? null : String(row.session_ref),
+    deviceId: row.device_id === null || row.device_id === undefined ? null : String(row.device_id),
+    accountId: row.account_id === null || row.account_id === undefined ? null : String(row.account_id),
+    reason: String(row.reason),
+    revokedAt: iso(String(row.revoked_at)),
+    status: String(row.status) as ShadowcoreRevocationRecord["status"],
+    attempts: Number(row.attempts ?? 0),
+    lastAttemptAt: toIsoOrNull(row.last_attempt_at),
+    lastError: row.last_error === null || row.last_error === undefined ? null : String(row.last_error),
+    deliveredAt: toIsoOrNull(row.delivered_at),
+  }
+}
+
+const REVOCATION_COLUMNS = "id, idempotency_key, created_at, subject_type, session_ref, device_id, account_id, reason, revoked_at, status, attempts, last_attempt_at, last_error, delivered_at"
+
+export async function enqueueShadowcoreRevocation(input: {
+  idempotencyKey: string
+  subjectType: ShadowcoreRevocationRecord["subjectType"]
+  sessionRef: string | null
+  deviceId: string | null
+  accountId: string | null
+  reason: string
+  revokedAt: number
+}): Promise<{ record: ShadowcoreRevocationRecord; created: boolean }> {
+  const id = randomUUID()
+  const revokedIso = new Date(input.revokedAt).toISOString()
+  if (usesSqlite()) {
+    const db = sqlite()
+    const result = db.prepare(`
+      INSERT INTO fx1_shadowcore_revocations_sqlite
+        (id, idempotency_key, created_at, subject_type, session_ref, device_id, account_id, reason, revoked_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(idempotency_key) DO NOTHING
+    `).run(
+      id,
+      input.idempotencyKey,
+      Math.floor(Date.now() / 1000),
+      input.subjectType,
+      input.sessionRef,
+      input.deviceId,
+      input.accountId,
+      input.reason.slice(0, 200),
+      revokedIso,
+    )
+    const row = db.prepare(
+      `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations_sqlite WHERE idempotency_key = ?`,
+    ).get(input.idempotencyKey) as Record<string, unknown>
+    return { record: mapShadowcoreRevocation(row, true), created: result.changes > 0 }
+  }
+  const sql = await pg()
+  const inserted = await sql.query(
+    `INSERT INTO fx1_shadowcore_revocations
+       (id, idempotency_key, subject_type, session_ref, device_id, account_id, reason, revoked_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))
+     ON CONFLICT (idempotency_key) DO NOTHING
+     RETURNING id`,
+    [
+      id,
+      input.idempotencyKey,
+      input.subjectType,
+      input.sessionRef,
+      input.deviceId,
+      input.accountId,
+      input.reason.slice(0, 200),
+      Math.floor(input.revokedAt / 1000),
+    ],
+  )
+  const rows = await sql.query(
+    `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations WHERE idempotency_key = $1`,
+    [input.idempotencyKey],
+  )
+  return { record: mapShadowcoreRevocation(rows[0] as Record<string, unknown>), created: inserted.length > 0 }
+}
+
+export async function listShadowcoreRevocations(limit = 50): Promise<ShadowcoreRevocationRecord[]> {
+  const bounded = Math.min(Math.max(1, Math.trunc(limit)), 200)
+  if (usesSqlite()) {
+    const rows = sqlite().prepare(
+      `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations_sqlite ORDER BY created_at DESC LIMIT ?`,
+    ).all(bounded) as Array<Record<string, unknown>>
+    return rows.map((row) => mapShadowcoreRevocation(row, true))
+  }
+  const sql = await pg()
+  const rows = await sql.query(
+    `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations ORDER BY created_at DESC LIMIT $1`,
+    [bounded],
+  ) as Array<Record<string, unknown>>
+  return rows.map((row) => mapShadowcoreRevocation(row))
+}
+
+export async function listPendingShadowcoreRevocations(limit = 20): Promise<ShadowcoreRevocationRecord[]> {
+  const bounded = Math.min(Math.max(1, Math.trunc(limit)), 100)
+  if (usesSqlite()) {
+    const rows = sqlite().prepare(
+      `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations_sqlite
+       WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?`,
+    ).all(bounded) as Array<Record<string, unknown>>
+    return rows.map((row) => mapShadowcoreRevocation(row, true))
+  }
+  const sql = await pg()
+  const rows = await sql.query(
+    `SELECT ${REVOCATION_COLUMNS} FROM fx1_shadowcore_revocations
+     WHERE status = 'pending' ORDER BY created_at ASC LIMIT $1`,
+    [bounded],
+  ) as Array<Record<string, unknown>>
+  return rows.map((row) => mapShadowcoreRevocation(row))
+}
+
+export async function markShadowcoreRevocationAttempt(
+  id: string,
+  outcome: { status: "pending" | "delivered" | "failed"; error: string | null },
+  nowSeconds: number,
+): Promise<void> {
+  if (usesSqlite()) {
+    sqlite().prepare(`
+      UPDATE fx1_shadowcore_revocations_sqlite
+      SET status = ?, attempts = attempts + 1, last_attempt_at = ?, last_error = ?,
+          delivered_at = CASE WHEN ? = 'delivered' THEN ? ELSE delivered_at END
+      WHERE id = ?
+    `).run(outcome.status, nowSeconds, outcome.error?.slice(0, 300) ?? null, outcome.status, nowSeconds, id)
+    return
+  }
+  const sql = await pg()
+  await sql.query(
+    `UPDATE fx1_shadowcore_revocations
+     SET status = $1, attempts = attempts + 1, last_attempt_at = to_timestamp($2), last_error = $3,
+         delivered_at = CASE WHEN $1 = 'delivered' THEN to_timestamp($2) ELSE delivered_at END
+     WHERE id = $4`,
+    [outcome.status, nowSeconds, outcome.error?.slice(0, 300) ?? null, id],
+  )
 }
 
 export async function recordAuthEvent(event: {

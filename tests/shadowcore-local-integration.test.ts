@@ -69,6 +69,7 @@ test(
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fx1-local-brain-integration-"))
   const originalSpawnSync = childProcess.spawnSync
   const originalAppendFileSync = fs.appendFileSync
+  const originalRenameSync = fs.renameSync
   const atomicReplaceTimings: number[] = []
   const auditAppendTimings: number[] = []
   const serviceAuthTimings: Array<{ phase: string; durationMs: number }> = []
@@ -92,6 +93,15 @@ test(
     if (isAuditAppend) auditAppendTimings.push(performance.now() - started)
     return result
   }) as typeof fs.appendFileSync
+  // Windows uses a PowerShell MoveFileEx helper; POSIX uses fs.renameSync. Measure the
+  // actual atomic replacement path on the current platform rather than one OS helper.
+  fs.renameSync = ((source: fs.PathLike, destination: fs.PathLike) => {
+    const isStateReplace = String(destination).endsWith("state.json")
+    const started = performance.now()
+    const result = (originalRenameSync as (...callArgs: unknown[]) => unknown)(source, destination)
+    if (isStateReplace) atomicReplaceTimings.push(performance.now() - started)
+    return result
+  }) as typeof fs.renameSync
   syncBuiltinESMExports()
   Reflect.set(process.env, "NODE_ENV", "test")
   process.env.FX1_DATA_DIR = path.join(tempRoot, "shadowcore-state")
@@ -134,6 +144,9 @@ test(
           if (sql.includes("UPDATE fx1_devices")) {
             const authorized = params[0] === ACCOUNT_ID && params[1] === DEVICE_ID && params[2] === expectedTokenHash
             return { rows: authorized ? [{ device_id: DEVICE_ID }] : [], rowCount: authorized ? 1 : 0 }
+          }
+          if (sql.includes("pg_catalog.pg_attribute")) {
+            return { rows: [{ tombstones: true }], rowCount: 1 }
           }
           if (sql.includes("SELECT record_id, title, content")) return { rows: [], rowCount: 0 }
           if (sql.includes("INSERT INTO fx1_brain_interactions")) {
@@ -488,8 +501,8 @@ test(
       t.diagnostic(`ten state writes: ${JSON.stringify({
         persistence_median_ms: median(writeDurationsMs),
         persistence_p95_ms: percentile(writeDurationsMs, 0.95),
-        powershell_process_median_ms: median(processDurations),
-        powershell_process_p95_ms: percentile(processDurations, 0.95),
+        atomic_replace_process_median_ms: median(processDurations),
+        atomic_replace_process_p95_ms: percentile(processDurations, 0.95),
         fs_rename_candidate_full_write_median_ms: median(nativeCandidateDurationsMs),
         fs_rename_candidate_full_write_p95_ms: percentile(nativeCandidateDurationsMs, 0.95),
         fs_rename_candidate_is_not_durability_equivalent: true,
@@ -503,6 +516,7 @@ test(
     else process.env.FX1_DATA_DIR = originalDataDir
     childProcess.spawnSync = originalSpawnSync
     fs.appendFileSync = originalAppendFileSync
+    fs.renameSync = originalRenameSync
     syncBuiltinESMExports()
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }
