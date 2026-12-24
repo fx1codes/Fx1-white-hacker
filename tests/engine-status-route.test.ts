@@ -16,9 +16,9 @@ function createRequest(cookie?: string) {
   return new NextRequest("http://localhost:3000/api/engine/status", { headers })
 }
 
-function adminCookie() {
+async function adminCookie() {
   process.env.FX1_SESSION_SECRET = TEST_SESSION_SECRET
-  return `fx1_admin_session=${createAdminSession("fx1faucet@gmail.com")}`
+  return `fx1_admin_session=${await createAdminSession("fx1faucet@gmail.com")}`
 }
 
 test.afterEach(() => {
@@ -61,7 +61,7 @@ test("admin engine status requests forward the server-side token", async () => {
     })
   }
 
-  const response = await GET(createRequest(adminCookie()))
+  const response = await GET(createRequest(await adminCookie()))
 
   assert.equal(response.status, 200)
   assert.equal(fetchCalls.length, 1)

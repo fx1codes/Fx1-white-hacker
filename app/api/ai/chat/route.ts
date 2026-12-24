@@ -7,7 +7,7 @@ import { getFx1AccountId } from "../../../../lib/fx1-account.ts";
 import { MAX_CHAT_BODY_BYTES, parseChatRequestBody } from "../../../../lib/ai/chat-contract.ts";
 
 export async function GET(request: NextRequest) {
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
   return NextResponse.json({
@@ -17,7 +17,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
   try {
@@ -39,6 +39,7 @@ export async function POST(request: NextRequest) {
     const contract = parseChatRequestBody(rawBody);
     const messages = contract?.messages;
     if (!messages) return NextResponse.json({ error: "Messages must contain 1–20 user/assistant entries, end with a user message, and stay within per-message limits." }, { status: 400 });
+    let shadowcoreState: string | undefined;
     if (body.provider === "auto") {
       const requestId = crypto.randomUUID();
       const deviceId = process.env.FX1_DEVICE_ID?.trim();
@@ -98,6 +99,7 @@ export async function POST(request: NextRequest) {
       if (body.allowFallback === false) {
         return NextResponse.json({ error: "SHADOWCORE Brain is unavailable and fallback is disabled.", requestId }, { status: 503 });
       }
+      shadowcoreState = brain.state;
     }
     const result = await routeRequest({
       messages,
@@ -107,7 +109,11 @@ export async function POST(request: NextRequest) {
       allowFallback: body.allowFallback,
     });
 
-    return NextResponse.json({ ...result, backend: "white-hacker-provider" }, { status: 200 });
+    return NextResponse.json({
+      ...result,
+      backend: "white-hacker-provider",
+      ...(shadowcoreState ? { shadowcoreState } : {}),
+    }, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "AI routing request failed.";
     return NextResponse.json({ error: message }, { status: 400 });

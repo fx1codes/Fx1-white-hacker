@@ -27,7 +27,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Same-origin requests only." }, { status: 403, headers: noStore })
   }
 
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
 

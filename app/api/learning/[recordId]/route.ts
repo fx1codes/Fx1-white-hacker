@@ -19,7 +19,7 @@ export async function POST(
   if (!sameOrigin) {
     return NextResponse.json({ error: "Request origin rejected." }, { status: 403, headers: noStore })
   }
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   const deviceId = process.env.FX1_DEVICE_ID?.trim()

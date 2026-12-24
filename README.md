@@ -10,6 +10,44 @@ My mission is to develop practical cybersecurity skills, build custom security t
 
 ---
 
+## WHITE HACKER workstation (current release)
+
+WHITE HACKER is the owner-operated Next.js workstation; **SHADOWCORE** (`github.com/Fx1cryptos/shadow-core`) is the separate intelligence engine it calls over a signed Ed25519 service channel. The workstation exposes 13 sections:
+
+1. Overview dashboard
+2. SHADOWCORE AI (signed BRAIN conversations with cancel, retry and server-persisted history)
+3. Security operations (assessment workspace, email security, cryptography lab)
+4. Reconnaissance & investigations (OSINT intelligence)
+5. Device management (enrollment, pairing, authorisation, revocation)
+6. Network intelligence (local engine and FX1 Core Bridge health)
+7. SENTINEL monitoring (honest "feed not connected" state + local security signals)
+8. Memory & intelligence (governed MIND learning)
+9. Voice & vision (browser speech in, browser speech out; no camera path)
+10. Provider & model management
+11. Administration (owner identity, sessions, remembered devices, lifecycle audit)
+12. Settings & integrations (SHADOWCORE connection portal and diagnostics)
+13. Activity & audit history
+
+Related documents:
+
+- [`docs/SHADOWCORE_INTEGRATION.md`](docs/SHADOWCORE_INTEGRATION.md) — trust path, endpoints, configuration, what is *not* exposed
+- [`docs/DEVICE_ENROLLMENT.md`](docs/DEVICE_ENROLLMENT.md) — pairing contract, states and limits
+- [`docs/FEATURE_INVENTORY.md`](docs/FEATURE_INVENTORY.md) — discovered features mapped to the navigation
+- [`AUTH_STORAGE.md`](AUTH_STORAGE.md) — owner sessions, remembered devices and renewal
+
+Key behaviour:
+
+- Owner sign-in persists in Neon Postgres (sessions, throttling, remembered devices, audit events); the SQLite adapter remains for single-host use and the unit tests. See `AUTH_STORAGE.md`.
+- Remembered browsers renew an expired session with a rotating single-use token; signing out revokes both session and remembered device.
+- Every API route verifies the owner session server-side; mutations also require same-origin requests.
+- SHADOWCORE credentials (`SHADOWCORE_ORIGIN`, `SHADOWCORE_SERVICE_KEY_ID`, `SHADOWCORE_SERVICE_PRIVATE_KEY`) are server-only. When they are absent the workstation reports "Not configured" and the AI workspace labels fallback-provider answers instead of pretending SHADOWCORE replied.
+- Device registration issues a 10-minute, 5-attempt pairing code stored only as a hash. Enrollment uses `POST /api/devices/enroll`; authorisation is a separate owner action recorded as local owner approval because SHADOWCORE exposes no per-device HEART authorisation to signed services.
+- No companion agents, MFA, recovery flow, SENTINEL alert feed, central evidence store or per-owner HEART assertions exist yet; the UI says so wherever the gap is visible.
+
+Development: `pnpm dev` (Next.js 16), `pnpm test` (Node test runner, 147 tests; the sibling-repo loopback integration test skips when `../shadow-core` is not checked out), `pnpm lint`, `pnpm build`.
+
+---
+
 🎯 Mission
 
 To become a skilled full-stack white-hat hacker with practical knowledge of:

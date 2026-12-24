@@ -100,8 +100,8 @@ function adminRequest(options: {
   return new NextRequest("https://white-hacker.example.test/api/shadowcore/status", { headers })
 }
 
-function validAdminCookie(): string {
-  return `${ADMIN_COOKIE}=${createAdminSession(ADMIN_EMAIL)}`
+async function validAdminCookie(): Promise<string> {
+  return `${ADMIN_COOKIE}=${await createAdminSession(ADMIN_EMAIL)}`
 }
 
 test.afterEach(() => {
@@ -306,7 +306,7 @@ test("automatic AI chat sends an Ed25519-signed Brain request and returns the co
 
   const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
     method: "POST",
-    headers: { cookie: validAdminCookie(), "content-type": "application/json" },
+    headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
     body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "summarize this" }] }),
   }))
   const payload = await response.json() as Record<string, unknown>
@@ -330,7 +330,7 @@ test("automatic AI chat does not fall back to a provider on SHADOWCORE permissio
 
   const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
     method: "POST",
-    headers: { cookie: validAdminCookie(), "content-type": "application/json" },
+    headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
     body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "authorized request" }] }),
   }))
   const payload = await response.json() as Record<string, unknown>
@@ -357,7 +357,7 @@ test("automatic AI chat falls back only for explicit unavailable Brain outcomes"
       return Response.json({ choices: [{ message: { content: "provider fallback" } }] })
     }
     const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
-      method: "POST", headers: { cookie: validAdminCookie(), "content-type": "application/json" },
+      method: "POST", headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
       body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "Perform an authorized security review" }] }),
     }))
     const result = await response.json() as Record<string, unknown>
@@ -382,7 +382,7 @@ test("automatic AI chat rejects missing and mismatched Brain request IDs without
       })
     }
     const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
-      method: "POST", headers: { cookie: validAdminCookie(), "content-type": "application/json" },
+      method: "POST", headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
       body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "query" }] }),
     }))
     assert.equal(response.status, 502)
@@ -581,7 +581,7 @@ test("status route rejects cross-origin requests", async () => {
     return Response.json({})
   }
 
-  const response = await GET(adminRequest({ cookie: validAdminCookie(), origin: "https://attacker.example" }))
+  const response = await GET(adminRequest({ cookie: await validAdminCookie(), origin: "https://attacker.example" }))
   assert.equal(response.status, 403)
   assert.equal(fetchCalled, false)
 })
@@ -591,7 +591,7 @@ test("status route does not forward browser credentials or expose service secret
   const calls: Array<{ url: URL; init?: RequestInit }> = []
   globalThis.fetch = successfulFetcher(calls)
   const request = adminRequest({
-    cookie: `${validAdminCookie()}; other=browser-cookie`,
+    cookie: `${await validAdminCookie()}; other=browser-cookie`,
     authorization: "Bearer human-operator-token",
   })
 
@@ -639,7 +639,7 @@ test("knowledge review preserves upstream permission-denied status", async () =>
     method: "POST",
     headers: {
       origin: "https://white-hacker.example.test",
-      cookie: validAdminCookie(),
+      cookie: await validAdminCookie(),
       "content-type": "application/json",
     },
     body: JSON.stringify({ decision: "approve" }),

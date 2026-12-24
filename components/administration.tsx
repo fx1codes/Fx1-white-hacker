@@ -1,0 +1,152 @@
+"use client"
+
+import { useState } from "react"
+import useSWR from "swr"
+import { MonitorSmartphone, ShieldAlert, ShieldCheck, X } from "lucide-react"
+import { apiFetch, swrFetcher } from "@/lib/client-api"
+import { ErrorNote, KeyValue, Panel, StatusBadge, formatDate, formatRelative, secondaryButtonClass } from "@/components/ui/primitives"
+
+type SessionInfo = { authenticated: boolean; email?: string; role?: string; expiresAt?: string; rememberedDevice?: boolean }
+type SessionRecord = { reference: string; email: string; deviceId: string | null; createdAt: string; expiresAt: string; lastSeenAt: string; userAgent: string | null }
+type RememberedDevice = { id: string; email: string; label: string; createdAt: string; lastUsedAt: string | null; expiresAt: string; revokedAt: string | null; userAgent: string | null; active: boolean }
+type AuthEvent = { id: number; createdAt: string; email: string | null; action: string; outcome: string; detail: Record<string, unknown> }
+type SessionsPayload = { sessions: SessionRecord[]; rememberedDevices: RememberedDevice[]; authEvents: AuthEvent[]; currentReference: string | null }
+
+export function Administration() {
+  const { data: session } = useSWR<SessionInfo>("/api/admin/session", swrFetcher)
+  const { data, error, isLoading, mutate } = useSWR<SessionsPayload>("/api/admin/sessions", swrFetcher)
+  const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState("")
+
+  async function post(action: string, extra: Record<string, unknown> = {}) {
+    setActionError("")
+    setBusy(true)
+    try {
+      const payload = await apiFetch<SessionsPayload>("/api/admin/sessions", { method: "POST", body: JSON.stringify({ action, ...extra }) })
+      await mutate(payload, { revalidate: false })
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Action failed.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const currentReference = data?.currentReference ?? null
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        <Panel title="Owner identity" description="There is exactly one human owner account. Identity lives on the server; browsers only hold revocable session cookies.">
+          <dl className="grid gap-4 sm:grid-cols-2">
+            <KeyValue label="Owner">{session?.email ?? "…"}</KeyValue>
+            <KeyValue label="Role">Administrator (sole human entry point)</KeyValue>
+            <KeyValue label="Session expires">{formatDate(session?.expiresAt)}</KeyValue>
+            <KeyValue label="Remembered device on this browser">{session?.rememberedDevice ? "Yes" : "No"}</KeyValue>
+          </dl>
+          <p className="mt-4 text-[11px] leading-5 text-muted">
+            Sessions last 12 hours. A remembered browser can renew an expired session for 30 days using a rotating, single-use device token stored as a hash. Owner records are never deleted for inactivity. Signing out revokes both the session and the remembered device on that browser.
+          </p>
+        </Panel>
+
+        <Panel title="Readiness of advanced owner protections">
+          <ul className="flex flex-col gap-3 text-xs leading-5">
+            <li className="flex items-start gap-3"><ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden="true" /><span><span className="font-medium text-foreground">MFA: not implemented.</span> <span className="text-muted">No TOTP enrolment or recovery codes exist yet; access relies on the scrypt-hashed password and revocable sessions.</span></span></li>
+            <li className="flex items-start gap-3"><ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden="true" /><span><span className="font-medium text-foreground">Recovery flow: manual only.</span> <span className="text-muted">Recovery uses the hosting platform&apos;s secret store to rotate FX1_ADMIN_PASSWORD_HASH or FX1_SESSION_SECRET; no self-service recovery exists.</span></span></li>
+            <li className="flex items-start gap-3"><ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden="true" /><span><span className="font-medium text-foreground">Owner assertion to SHADOWCORE: not available.</span> <span className="text-muted">Privileged SHADOWCORE calls currently use the signed WHITE HACKER service identity. SHADOWCORE exposes no endpoint for short-lived per-owner assertions yet.</span></span></li>
+            <li className="flex items-start gap-3"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" /><span><span className="font-medium text-foreground">Account persistence: durable.</span> <span className="text-muted">Owner sessions, remembered devices and sign-in events are stored in the workstation database, separate from SHADOWCORE.</span></span></li>
+          </ul>
+        </Panel>
+      </div>
+
+      {actionError ? <ErrorNote>{actionError}</ErrorNote> : null}
+      {error ? <ErrorNote>Session records unavailable: {error instanceof Error ? error.message : "unknown error"}</ErrorNote> : null}
+
+      <Panel
+        title="Active owner sessions"
+        description="Revoke any session you do not recognise. The current session must be ended with Sign out."
+        actions={
+          <button type="button" disabled={busy || !data} onClick={() => void post("revoke-other-sessions")} className={secondaryButtonClass}>
+            Revoke all other sessions
+          </button>
+        }
+      >
+        {isLoading ? <p className="text-sm text-muted">Loading sessions…</p> : null}
+        {(data?.sessions.length ?? 0) === 0 && !isLoading ? <p className="text-xs text-muted">No active sessions found.</p> : null}
+        <ul className="flex flex-col gap-2">
+          {data?.sessions.map((item) => (
+            <li key={item.reference} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-raised/50 px-3 py-2.5 text-xs">
+              <div className="min-w-0">
+                <p className="flex items-center gap-2 font-medium text-foreground">
+                  {item.userAgent ?? "Unknown browser"}
+                  {item.reference === currentReference ? <StatusBadge tone="accent">This session</StatusBadge> : null}
+                </p>
+                <p className="mt-1 font-mono text-[10px] text-muted">
+                  {item.reference} · created {formatRelative(item.createdAt)} · expires {formatDate(item.expiresAt)}
+                </p>
+              </div>
+              {item.reference !== currentReference ? (
+                <button type="button" disabled={busy} onClick={() => void post("revoke-session", { reference: item.reference })} className={`${secondaryButtonClass} text-danger`}>
+                  <X className="size-4" /> Revoke
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      </Panel>
+
+      <Panel title="Remembered devices" description="Browsers allowed to renew the owner session after it expires.">
+        {(data?.rememberedDevices.length ?? 0) === 0 && !isLoading ? <p className="text-xs text-muted">No remembered devices. Enable &quot;Remember this device&quot; on the sign-in screen to add one.</p> : null}
+        <ul className="flex flex-col gap-2">
+          {data?.rememberedDevices.map((device) => {
+            const active = device.active
+            return (
+              <li key={device.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-raised/50 px-3 py-2.5 text-xs">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-2 font-medium text-foreground">
+                    <MonitorSmartphone className="size-3.5 text-accent" aria-hidden="true" />
+                    {device.label}
+                    <StatusBadge tone={active ? "ok" : "neutral"}>{active ? "Active" : device.revokedAt ? "Revoked" : "Expired"}</StatusBadge>
+                  </p>
+                  <p className="mt-1 font-mono text-[10px] text-muted">
+                    issued {formatDate(device.createdAt)} · last used {device.lastUsedAt ? formatRelative(device.lastUsedAt) : "never"} · expires {formatDate(device.expiresAt)}
+                  </p>
+                </div>
+                {active ? (
+                  <button type="button" disabled={busy} onClick={() => void post("revoke-remembered-device", { id: device.id })} className={`${secondaryButtonClass} text-danger`}>
+                    <X className="size-4" /> Forget
+                  </button>
+                ) : null}
+              </li>
+            )
+          })}
+        </ul>
+      </Panel>
+
+      <Panel title="Session lifecycle audit" description="Newest sign-in, renewal and revocation events.">
+        <div className="fx-scroll overflow-x-auto">
+          <table className="w-full min-w-[34rem] border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-line text-[10px] uppercase tracking-[0.16em] text-muted">
+                <th className="py-2 pr-3 font-semibold">When</th>
+                <th className="py-2 pr-3 font-semibold">Action</th>
+                <th className="py-2 pr-3 font-semibold">Outcome</th>
+                <th className="py-2 font-semibold">Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data?.authEvents.map((event) => (
+                <tr key={event.id} className="border-b border-line/60 align-top">
+                  <td className="py-2 pr-3 font-mono text-[11px] text-muted">{formatDate(event.createdAt)}</td>
+                  <td className="py-2 pr-3 text-foreground">{event.action.replace(/_/g, " ")}</td>
+                  <td className="py-2 pr-3"><StatusBadge tone={event.outcome === "success" ? "ok" : event.outcome === "rejected" || event.outcome === "rate_limited" ? "danger" : "warn"}>{event.outcome.replace(/_/g, " ")}</StatusBadge></td>
+                  <td className="py-2 font-mono text-[10px] text-muted">{JSON.stringify(event.detail)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {(data?.authEvents.length ?? 0) === 0 && !isLoading ? <p className="mt-3 text-xs text-muted">No sign-in events recorded yet.</p> : null}
+      </Panel>
+    </div>
+  )
+}

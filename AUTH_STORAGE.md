@@ -1,23 +1,40 @@
 # WHITE HACKER authentication storage
 
-WHITE HACKER now uses Node's built-in SQLite module to keep administrator sessions and login throttling in a durable local database. The database stores only a hash of each random session ID; session cookies are signed, expire after 12 hours, and are revoked on logout. The login throttle is atomic and applies to the single administrator account, so changing `X-Forwarded-For` cannot reset the counter.
+Owner authentication supports two persistence adapters behind one contract (`lib/admin-auth-store.ts`):
 
-This adapter is intentionally **single-instance and single-host**. Keep the database on a durable local disk, restrict the directory to the application identity, back it up using the hosting platform's encrypted backup mechanism, and run only one WHITE HACKER instance. Do not put the SQLite file on a network share. Do not deploy this authentication store to Vercel/serverless or multiple replicas; those environments need a shared transactional session/rate-limit store before deployment.
+1. **Neon Postgres (preferred; required for serverless and multi-instance hosting).** Selected automatically when no `FX1_AUTH_DATABASE_PATH` is configured and a Postgres URL is present (`POSTGRES_URL`, `DATABASE_URL`, `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING`, in that order). Tables are created idempotently on first use (`lib/schema.ts`): `fx1_owner_sessions`, `fx1_owner_login_throttle`, `fx1_remembered_devices`, `fx1_owner_auth_events`.
+2. **SQLite on durable local storage (single-host installations and the unit tests).** Selected whenever `FX1_AUTH_DATABASE_PATH` is set to an absolute path.
 
-The Node runtime must be 22.13.0 or newer for `node:sqlite`. Production startup requires:
+Both adapters store only a SHA-256 hash of each random session ID and of each remembered-device token. Session cookies are HMAC-signed, HTTP-only, `SameSite=Strict`, expire after 12 hours and are revoked on logout. The login throttle is atomic and applies to the single administrator account, so changing `X-Forwarded-For` cannot reset the counter.
+
+## Required configuration
 
 - `FX1_ADMIN_EMAIL`
-- `FX1_ADMIN_PASSWORD_HASH` (preferred scrypt verifier)
+- `FX1_ADMIN_PASSWORD_HASH` (preferred scrypt verifier) or the legacy `FX1_ADMIN_PASSWORD` (at least 16 bytes; migration path only)
 - `FX1_SESSION_SECRET` (at least 32 bytes, generated out of band)
-- `FX1_AUTH_DATABASE_PATH` (absolute path on durable local storage)
+- Neon Postgres connection (production) **or** `FX1_AUTH_DATABASE_PATH` (single host, absolute path on durable local storage)
 
-For a migration from existing `FX1_ADMIN_PASSWORD`, the application temporarily accepts that setting only when no encoded hash is configured. Create the new verifier in a hidden-input terminal, install it in the host secret store, restart, confirm sign-in, then remove the legacy password variable:
+Missing or too-short values fail closed: `isAdminAuthConfigured()` is false and sign-in answers `503`.
+
+## Remembered devices and renewal
+
+- Sign-in can opt in to "Remember this device for 30 days". A random token (`fx1_owner_device` cookie, HTTP-only, `SameSite=Strict`) is stored as a SHA-256 hash with its label, user agent and expiry.
+- When the 12-hour session expires, `/api/admin/session/renew` accepts a valid device token, rotates it (single use — the previous token stops working), creates a fresh session and writes `session_renewed` to the audit table.
+- Signing out revokes the session **and** the remembered device on that browser, so a signed-out browser cannot renew itself.
+- Administration lists active sessions and remembered devices and can revoke any of them. The current session must be ended with Sign out.
+- Owner records are not deleted for inactivity. Expired session rows older than seven days are pruned when a new session is created.
+
+## Not implemented yet
+
+- MFA (TOTP enrolment, recovery codes)
+- Self-service recovery (rotate `FX1_ADMIN_PASSWORD_HASH` / `FX1_SESSION_SECRET` in the host secret store instead)
+- Short-lived per-owner assertions to SHADOWCORE HEART
+
+## Creating a scrypt verifier
 
 ```powershell
 $verifierPath = Join-Path $env:TEMP 'fx1-admin-verifier.env'
 pnpm auth:hash-password -- --out $verifierPath
 ```
 
-The helper does not echo the entered password or verifier and refuses to overwrite an existing file. Treat the generated file as a secret and transfer it directly to the deployment secret manager. The environment variable is read by the server only; never prefix it with `NEXT_PUBLIC_`.
-
-Login throttling is persisted in the same SQLite database and intentionally applies to the one configured administrator account rather than an untrusted forwarded IP address. An upstream proxy may add its own IP-based controls, but it must overwrite forwarding headers and be configured explicitly.
+The helper does not echo the entered password or verifier and refuses to overwrite an existing file. Treat the generated file as a secret and transfer it directly to the deployment secret manager. Never prefix secrets with `NEXT_PUBLIC_`.

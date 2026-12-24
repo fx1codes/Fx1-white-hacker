@@ -312,6 +312,143 @@ export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promis
   return { state: "verified", serviceId: SERVICE_ID, status: "available", checkedAt }
 }
 
+export type ShadowcoreCheckState =
+  | "verified"
+  | "not_configured"
+  | "configuration_error"
+  | "authentication_failed"
+  | "permission_denied"
+  | "endpoint_missing"
+  | "rate_limited"
+  | "unavailable"
+  | "rejected"
+
+export type ShadowcoreConfigurationSummary = {
+  origin: boolean
+  keyId: boolean
+  privateKey: boolean
+  originHost: string | null
+  localInsecureDevAllowed: boolean
+}
+
+export type ShadowcoreDiagnostics = {
+  overall: ShadowcoreStatus["state"] | "configuration_error"
+  configuration: ShadowcoreConfigurationSummary
+  verify: { state: ShadowcoreCheckState; permissions: string[] | null; keyIdMatches: boolean | null }
+  status: { state: ShadowcoreCheckState; checkedAt: string | null }
+  learning: { state: ShadowcoreCheckState; storage: string | null }
+  timingMs: number | null
+}
+
+function describeEndpointState(result: ShadowcoreEndpointResult): ShadowcoreCheckState {
+  switch (result.state) {
+    case "response": return "verified"
+    case "not_configured": return "not_configured"
+    case "configuration_error": return "configuration_error"
+    case "authentication_failed": return "authentication_failed"
+    case "permission_denied": return "permission_denied"
+    case "endpoint_not_found": return "endpoint_missing"
+    case "rate_limited": return "rate_limited"
+    case "service_unavailable": return "unavailable"
+    default: return "rejected"
+  }
+}
+
+export function describeShadowcoreConfiguration(env: ClientEnvironment = process.env): ShadowcoreConfigurationSummary {
+  const originValue = env.SHADOWCORE_ORIGIN?.trim()
+  let originHost: string | null = null
+  if (originValue) {
+    try {
+      const origin = new URL(originValue)
+      originHost = origin.username || origin.password ? null : origin.host
+    } catch {
+      originHost = null
+    }
+  }
+  return {
+    origin: Boolean(originValue),
+    keyId: Boolean(env.SHADOWCORE_SERVICE_KEY_ID?.trim()),
+    privateKey: Boolean(env.SHADOWCORE_SERVICE_PRIVATE_KEY?.trim()),
+    originHost,
+    localInsecureDevAllowed: env.NODE_ENV === "development" && env.SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV === "true",
+  }
+}
+
+/**
+ * Runs the signed, read-only integration checks (auth verify, service status,
+ * learning storage status) without triggering inference. Never returns keys.
+ */
+export async function diagnoseShadowcore(options: ClientOptions = {}): Promise<ShadowcoreDiagnostics> {
+  const env = options.env ?? process.env
+  const configuration = describeShadowcoreConfiguration(env)
+  const config = loadConfiguration(env)
+  const emptyDiagnostics = (overall: ShadowcoreDiagnostics["overall"]): ShadowcoreDiagnostics => ({
+    overall,
+    configuration,
+    verify: { state: overall === "not_configured" ? "not_configured" : "configuration_error", permissions: null, keyIdMatches: null },
+    status: { state: "not_configured", checkedAt: null },
+    learning: { state: "not_configured", storage: null },
+    timingMs: null,
+  })
+  if (!config) {
+    return emptyDiagnostics(hasAnyServiceConfiguration(env) ? "configuration_error" : "not_configured")
+  }
+
+  const timing: { value: number | null } = { value: null }
+  const requestOptions = {
+    fetcher: options.fetcher ?? globalThis.fetch,
+    now: options.now ?? Date.now,
+    nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: (phase: "signature_generation", durationMs: number) => {
+      if (phase === "signature_generation") timing.value = Math.round(durationMs * 100) / 100
+    },
+  }
+
+  const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions)
+  const verifyState = describeEndpointState(verification)
+  const permissions = verification.state === "response" && isRecord(verification.payload) && Array.isArray(verification.payload.permissions)
+    && verification.payload.permissions.every((item) => typeof item === "string")
+    ? verification.payload.permissions as string[]
+    : null
+  const keyIdMatches = verification.state === "response" && isRecord(verification.payload) && typeof verification.payload.keyId === "string"
+    ? verification.payload.keyId === config.keyId
+    : null
+  const verifyOk = verification.state === "response" && isVerificationResponse(verification.payload, config.keyId)
+
+  const statusResponse = await requestEndpoint(config, STATUS_PATH, requestOptions)
+  const checkedAt = statusResponse.state === "response" ? getCheckedAt(statusResponse.payload) : null
+  const statusState: ShadowcoreCheckState = statusResponse.state === "response"
+    ? (checkedAt ? "verified" : "rejected")
+    : describeEndpointState(statusResponse)
+  const learningResponse = await callShadowcoreLearning("learning/status", undefined, options)
+  const learningState: ShadowcoreCheckState = learningResponse.state === "response" ? "verified" : describeEndpointState(learningResponse)
+  const learningStorage = learningResponse.state === "response" && isRecord(learningResponse.payload) && typeof learningResponse.payload.learningStorage === "string"
+    ? learningResponse.payload.learningStorage
+    : null
+
+  let overall: ShadowcoreDiagnostics["overall"]
+  if (!verifyOk) {
+    overall = verification.state === "response" || verification.state === "permission_denied" || verification.state === "authentication_failed"
+      ? "authentication_failed"
+      : "service_unavailable"
+  } else if (!checkedAt || statusState !== "verified") {
+    overall = "service_unavailable"
+  } else {
+    const ageMs = requestOptions.now() - Date.parse(checkedAt)
+    overall = ageMs > MAX_STATUS_AGE_MS || ageMs < -MAX_FUTURE_STATUS_SKEW_MS ? "stale" : "verified"
+  }
+
+  return {
+    overall,
+    configuration,
+    verify: { state: verifyOk ? "verified" : verifyState === "verified" ? "rejected" : verifyState, permissions, keyIdMatches },
+    status: { state: statusState, checkedAt },
+    learning: { state: learningState, storage: learningStorage },
+    timingMs: timing.value,
+  }
+}
+
 export async function callShadowcoreLearning(
   endpoint: LearningEndpoint,
   payload?: Record<string, unknown>,

@@ -43,7 +43,7 @@ function learningPayload(body: Record<string, unknown>) {
 }
 
 export async function GET(request: NextRequest) {
-  if (!sameOrigin(request) || !isAdminRequestAuthenticated(request)) {
+  if (!sameOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   if (!process.env.FX1_DEVICE_ID?.trim() || !process.env.FX1_DEVICE_TOKEN?.trim()) {
@@ -60,7 +60,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!sameOrigin(request) || !isAdminRequestAuthenticated(request)) {
+  if (!sameOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   let body: Record<string, unknown>

@@ -15,7 +15,12 @@ const DEVICE_ID = "c5de6209-fc31-4f58-9903-3e81170ab8d7"
 const REQUEST_ID = "bc53c284-0c07-47ea-860f-1dcc1b2eb6d7"
 const KEY_ID = "white-hacker-local-integration"
 const DEVICE_TOKEN = randomBytes(32).toString("base64url")
-const shadowcoreRequire = createRequire(new URL("../../shadow-core/package.json", import.meta.url))
+const shadowcorePackageUrl = new URL("../../shadow-core/package.json", import.meta.url)
+// This suite exercises the real sibling SHADOWCORE routes over loopback. Without that
+// separate checkout (for example in a single-repository CI job) it is skipped rather
+// than failing on a missing external dependency.
+const shadowcoreSiblingMissing = !fs.existsSync(shadowcorePackageUrl)
+const shadowcoreRequire = createRequire(shadowcorePackageUrl)
 const importShadowcoreModule = (relativePath: string) =>
   import(new URL(relativePath, import.meta.url).href)
 type IntegrationState = {
@@ -55,7 +60,10 @@ type ExpressFactory = {
   json(options: { verify(request: ExpressRequest, response: ExpressResponse, body: Buffer): void }): ExpressHandler
 }
 
-test("WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP", async (t) => {
+test(
+  "WHITE HACKER reaches the real SHADOWCORE Brain route over loopback HTTP",
+  { skip: shadowcoreSiblingMissing ? "sibling shadow-core checkout is not present" : false },
+  async (t) => {
   const originalNodeEnv = process.env.NODE_ENV
   const originalDataDir = process.env.FX1_DATA_DIR
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fx1-local-brain-integration-"))

@@ -180,6 +180,7 @@ async function providerResponse(
   }
   } catch (error) {
     if (controller.signal.aborted) throw new Error("The AI provider request timed out.");
+    if (error instanceof TypeError) throw new Error(`The ${provider} provider could not be reached from this server.`);
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -219,6 +220,12 @@ export async function routeRequest(request: RouterRequest): Promise<RouterRespon
   let finalModel = selectedModel;
 
   if (!providerHealth.available && allowFallback) {
+    const fallbackHealth = selectedProvider === "ollama" ? providerHealth : await healthCheck("ollama", env);
+    if (!fallbackHealth.available) {
+      throw new Error(
+        providerHealth.reason ?? `Selected model ${selectedProvider}/${selectedModel.id} is unavailable and no local fallback is reachable.`,
+      );
+    }
     finalProvider = "ollama";
     finalModel = inferPreferredModel(true);
   }

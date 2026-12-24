@@ -41,7 +41,7 @@ async function proxy(request: NextRequest, context: RouteContext) {
     return NextResponse.json({ detail: "Same-origin requests only." }, { status: 403 })
   }
 
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json(
       { error: "Administrator authentication required." },
       { status: 401, headers: { "Cache-Control": "no-store" } },

@@ -45,8 +45,30 @@ export function evaluateRequestPermissions(
     "incident response",
   ];
 
+  // Ordinary informational or engineering phrasing from the authenticated owner is not a
+  // security violation; it simply needs the same cautious defensive framing.
+  const benignEngineeringIntents = [
+    "summar",
+    "explain",
+    "describe",
+    "overview",
+    "status",
+    "what can",
+    "how do",
+    "list ",
+    "review",
+    "draft",
+    "plan",
+    "compare",
+    "debug",
+    "troubleshoot",
+    "configure",
+    "document",
+  ];
+
   const isLegitimateSecurityRequest =
     safeSecurityIndicators.some((term) => lower.includes(term)) ||
+    benignEngineeringIntents.some((term) => lower.includes(term)) ||
     lower.includes("ethical") ||
     lower.includes("authorized");
 

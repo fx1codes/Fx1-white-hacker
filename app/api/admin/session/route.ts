@@ -1,10 +1,18 @@
 import { NextResponse } from "next/server"
-import { ADMIN_EMAIL, isAdminAuthenticated } from "../../../../lib/admin-auth"
+import { getCurrentAdminSession } from "../../../../lib/admin-auth"
 
 export async function GET() {
-  const authenticated = await isAdminAuthenticated()
+  const session = await getCurrentAdminSession()
   return NextResponse.json(
-    authenticated ? { authenticated: true, email: ADMIN_EMAIL, role: "admin" } : { authenticated: false },
+    session
+      ? {
+          authenticated: true,
+          email: session.email,
+          role: "admin",
+          expiresAt: new Date(session.expiresAt * 1000).toISOString(),
+          rememberedDevice: session.deviceId !== null,
+        }
+      : { authenticated: false },
     { headers: { "Cache-Control": "no-store" } },
   )
 }
