@@ -101,7 +101,7 @@ export default function AdminLoginPage() {
 
         <h1 className="mt-6 text-2xl font-semibold tracking-tight text-foreground">Administrator sign in</h1>
         <p className="mt-2 text-sm leading-6 text-muted">
-          WHITE HACKER is the sole human owner entry point. Owner identity persists on the server; browser sessions stay short-lived.
+          WHITE HACKER is the sole human owner entry point. Owner identity persists on the server; browser sessions stay signed in until you sign out or revoke them.
         </p>
 
         {phase === "checking" || phase === "restoring" ? (
@@ -162,7 +162,7 @@ export default function AdminLoginPage() {
         ) : null}
 
         <p className="mt-6 text-xs leading-5 text-muted">
-          Credentials are verified server-side with scrypt. Sessions are signed, HTTP-only, revocable, and expire after 12 hours.
+          Credentials are verified server-side with scrypt. Sessions are signed, HTTP-only, revocable, and roll forward on every visit so they stay active until you sign out.
         </p>
       </section>
     </main>

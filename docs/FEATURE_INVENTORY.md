@@ -21,5 +21,6 @@ Discovered before this release and mapped into the 13-section navigation. Existi
 ## Authentication and storage changes
 
 - Owner sessions, login throttling, remembered devices and sign-in events now persist in the Neon Postgres database when no local SQLite path is configured. The SQLite adapter remains for single-host installations and unit tests (`FX1_AUTH_DATABASE_PATH`).
-- Remembered device: 30-day rotating, single-use token stored as SHA-256 hash. Sign-in can opt in; an expired session is renewed silently when the browser presents a valid device token. Logout revokes both session and remembered device.
+- Owner session: rolling one-year window, extended by `/api/admin/session` once fewer than 30 days remain, so the session does not expire after 12 hours; sign-out and revocation still end it immediately.
+- Remembered device: 30-day rotating, single-use token stored as SHA-256 hash. Sign-in can opt in; a missing session is renewed silently when the browser presents a valid device token. Logout revokes both session and remembered device.
 - All API routes authorise on the server with the verified session cookie; mutations additionally require same-origin requests.

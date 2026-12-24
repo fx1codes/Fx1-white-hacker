@@ -5,7 +5,10 @@ import "./support/auth-test-database.ts"
 import { POST as loginPost } from "../app/api/admin/login/route.ts"
 import { POST as logoutPost } from "../app/api/admin/logout/route.ts"
 import { POST as renewPost } from "../app/api/admin/session/renew/route.ts"
+import { GET as sessionGet } from "../app/api/admin/session/route.ts"
 import {
+  ADMIN_SESSION_ROLL_WINDOW_SECONDS,
+  ADMIN_SESSION_SECONDS,
   authenticateAdmin,
   checkAdminLoginThrottle,
   clearAdminLoginThrottle,
@@ -16,6 +19,7 @@ import {
   renewAdminSessionFromRememberedDevice,
   revokeAdminSession,
   revokeRememberedDeviceByToken,
+  rollAdminSession,
   verifyAdminSession,
 } from "../lib/admin-session.ts"
 
@@ -69,11 +73,43 @@ test("admin authentication requires a sufficiently long password, valid hash, au
   }
 })
 
-test("signed admin sessions validate and expire", async () => {
+test("signed admin sessions stay valid past 12 hours and are bounded by the rolling year window", async () => {
   const now = 1_800_000_000_000
   const token = await createAdminSession("fx1faucet@gmail.com", now)
   assert.equal(await verifyAdminSession(token, now), true)
-  assert.equal(await verifyAdminSession(token, now + 13 * 60 * 60 * 1000), false)
+  assert.equal(await verifyAdminSession(token, now + 12 * 60 * 60 * 1000), true)
+  assert.equal(await verifyAdminSession(token, now + (ADMIN_SESSION_SECONDS - 60) * 1000), true)
+  assert.equal(await verifyAdminSession(token, now + (ADMIN_SESSION_SECONDS + 60) * 1000), false)
+})
+
+test("active owner sessions roll forward instead of expiring and still end on revocation", async () => {
+  const now = 1_800_000_000_000
+  const token = await createAdminSession("fx1faucet@gmail.com", now)
+  const rollAt = now + (ADMIN_SESSION_SECONDS - ADMIN_SESSION_ROLL_WINDOW_SECONDS + 60) * 1000
+  const rolled = await rollAdminSession(token, rollAt)
+  assert.ok(rolled)
+  assert.equal(rolled.expiresAt, Math.floor(rollAt / 1000) + ADMIN_SESSION_SECONDS)
+  assert.equal(await verifyAdminSession(rolled.token, rollAt), true)
+  assert.equal(await verifyAdminSession(rolled.token, rollAt + (ADMIN_SESSION_SECONDS - 60) * 1000), true)
+  await revokeAdminSession(rolled.token, rollAt)
+  assert.equal(await verifyAdminSession(rolled.token, rollAt), false)
+})
+
+test("session endpoint extends a session inside the roll window and refreshes its cookie", async () => {
+  const nearExpiryStart = Date.now() - (ADMIN_SESSION_SECONDS - 10) * 1000
+  const token = await createAdminSession("fx1faucet@gmail.com", nearExpiryStart)
+  const response = await sessionGet(new NextRequest("https://fx1.example/api/admin/session", {
+    headers: { cookie: `fx1_admin_session=${token}` },
+  }))
+  assert.equal(response.status, 200)
+  const body = await response.json() as { authenticated: boolean; expiresAt: string }
+  assert.equal(body.authenticated, true)
+  assert.ok(Date.parse(body.expiresAt) > Date.now() + (ADMIN_SESSION_SECONDS - 120) * 1000)
+  const setCookie = response.headers.getSetCookie().find((value) => value.startsWith("fx1_admin_session="))
+  assert.ok(setCookie, "refreshed session cookie is issued")
+  assert.match(setCookie, new RegExp(`Max-Age=${ADMIN_SESSION_SECONDS}`))
+  const refreshed = setCookie.split(";")[0].slice("fx1_admin_session=".length)
+  assert.equal(await verifyAdminSession(refreshed), true)
 })
 
 test("server-side session revocation immediately invalidates an otherwise valid cookie", async () => {

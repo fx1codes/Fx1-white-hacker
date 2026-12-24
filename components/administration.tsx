@@ -44,7 +44,7 @@ export function Administration() {
             <KeyValue label="Remembered device on this browser">{session?.rememberedDevice ? "Yes" : "No"}</KeyValue>
           </dl>
           <p className="mt-4 text-[11px] leading-5 text-muted">
-            Sessions last 12 hours. A remembered browser can renew an expired session for 30 days using a rotating, single-use device token stored as a hash. Owner records are never deleted for inactivity. Signing out revokes both the session and the remembered device on that browser.
+            Sessions roll forward instead of expiring: each sign-in lasts a year, and every visit plus the workstation keep-alive extends it by another year once fewer than 30 days remain. A remembered browser can still renew a missing session for 30 days using a rotating, single-use device token stored as a hash. Owner records are never deleted for inactivity. Signing out revokes both the session and the remembered device on that browser.
           </p>
         </Panel>
 

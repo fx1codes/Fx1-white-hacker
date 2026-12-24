@@ -234,6 +234,24 @@ export async function isAdminSessionActive(sessionIdHash: string, email: string,
   return rows.length > 0
 }
 
+export async function extendAdminSessionRecord(sessionIdHash: string, email: string, expiresAt: number, nowSeconds: number): Promise<boolean> {
+  if (usesSqlite()) {
+    const result = sqlite().prepare(`
+      UPDATE admin_sessions SET expires_at = ?, last_seen_at = ?
+      WHERE session_id_hash = ? AND email = ? AND expires_at > ? AND revoked_at IS NULL
+    `).run(expiresAt, nowSeconds, sessionIdHash, email, nowSeconds)
+    return result.changes > 0
+  }
+  const sql = await pg()
+  const rows = await sql.query(
+    `UPDATE fx1_owner_sessions SET expires_at = to_timestamp($1), last_seen_at = to_timestamp($2)
+     WHERE session_id_hash = $3 AND email = $4 AND expires_at > to_timestamp($2) AND revoked_at IS NULL
+     RETURNING session_id_hash`,
+    [expiresAt, nowSeconds, sessionIdHash, email],
+  )
+  return rows.length > 0
+}
+
 export async function revokeAdminSessionRecord(sessionIdHash: string, nowSeconds: number): Promise<void> {
   if (usesSqlite()) {
     sqlite().prepare(`

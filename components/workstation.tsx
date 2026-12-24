@@ -113,7 +113,8 @@ export function Workstation() {
   const mobileNavCloseRef = useRef<HTMLButtonElement>(null)
 
   const { data: engine, error: engineError } = useSWR<EngineStatus>("/api/engine/status", swrFetcher, { refreshInterval: 30_000 })
-  const { data: session } = useSWR<{ authenticated: boolean; email?: string; expiresAt?: string }>("/api/admin/session", swrFetcher)
+  // Revalidating this endpoint keeps the rolling owner session alive while the workstation stays open.
+  const { data: session } = useSWR<{ authenticated: boolean; email?: string; expiresAt?: string }>("/api/admin/session", swrFetcher, { refreshInterval: 60 * 60 * 1000 })
   const engineConnected = engine?.status === "ready"
 
   useEffect(() => {

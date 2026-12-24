@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafe
 import {
   clearAdminLoginAttempts,
   consumeAdminLoginAttempt,
+  extendAdminSessionRecord,
   findRememberedDeviceById,
   insertAdminSession,
   insertRememberedDevice,
@@ -16,7 +17,10 @@ import {
 export const ADMIN_EMAIL = (process.env.FX1_ADMIN_EMAIL || "fx1faucet@gmail.com").trim().toLowerCase()
 export const ADMIN_COOKIE = "fx1_admin_session"
 export const REMEMBERED_DEVICE_COOKIE = "fx1_owner_device"
-export const ADMIN_SESSION_SECONDS = 60 * 60 * 12
+// Owner sessions are rolling: they last a year and every visit, plus the dashboard keep-alive,
+// pushes the expiry forward again once less than 30 days remain. Sign-out and revocation still end them immediately.
+export const ADMIN_SESSION_SECONDS = 60 * 60 * 24 * 365
+export const ADMIN_SESSION_ROLL_WINDOW_SECONDS = 60 * 60 * 24 * 30
 export const REMEMBERED_DEVICE_SECONDS = 60 * 60 * 24 * 30
 const SCRYPT_N = 16_384
 const SCRYPT_R = 8
@@ -163,6 +167,39 @@ export async function getAdminSessionDetails(token: string | undefined, now = Da
 
 export async function verifyAdminSession(token: string | undefined, now = Date.now()): Promise<boolean> {
   return (await getAdminSessionDetails(token, now)) !== null
+}
+
+export function adminSessionNeedsExtension(expiresAt: number, now = Date.now()): boolean {
+  return expiresAt - Math.floor(now / 1000) <= ADMIN_SESSION_ROLL_WINDOW_SECONDS
+}
+
+export type AdminSessionRoll = {
+  token: string
+  email: string
+  expiresAt: number
+  deviceId: string | null
+  reference: string
+}
+
+export async function rollAdminSession(token: string | undefined, now = Date.now()): Promise<AdminSessionRoll | null> {
+  const payload = readSignedPayload(token)
+  const nowSeconds = Math.floor(now / 1000)
+  if (!payload || payload.exp <= nowSeconds) return null
+  try {
+    const hash = sessionIdHash(payload.sid)
+    const expiresAt = nowSeconds + ADMIN_SESSION_SECONDS
+    if (!(await extendAdminSessionRecord(hash, payload.sub, expiresAt, nowSeconds))) return null
+    const nextPayload = Buffer.from(JSON.stringify({
+      sid: payload.sid,
+      sub: payload.sub,
+      role: "admin",
+      exp: expiresAt,
+      ...(payload.did ? { did: payload.did } : {}),
+    } satisfies SessionPayload)).toString("base64url")
+    return { token: `${nextPayload}.${sign(nextPayload)}`, email: payload.sub, expiresAt, deviceId: payload.did ?? null, reference: hash.slice(0, 24) }
+  } catch {
+    return null
+  }
 }
 
 export async function revokeAdminSession(token: string | undefined, now = Date.now()): Promise<void> {

@@ -4,12 +4,14 @@ import {
   ADMIN_SESSION_SECONDS,
   REMEMBERED_DEVICE_COOKIE,
   REMEMBERED_DEVICE_SECONDS,
+  adminSessionNeedsExtension,
+  getAdminSessionDetails,
   getAdminSessionToken,
   getRememberedDeviceToken,
   isAdminAuthConfigured,
   recordAuthEvent,
   renewAdminSessionFromRememberedDevice,
-  verifyAdminSession,
+  rollAdminSession,
 } from "../../../../../lib/admin-session.ts"
 
 const noStore = { "Cache-Control": "no-store" }
@@ -37,9 +39,23 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ authenticated: false, error: "Administrator sign-in is not configured on this server." }, { status: 503, headers: noStore })
   }
 
-  // An existing valid session wins; renewal must never extend a session that is still active.
-  if (await verifyAdminSession(getAdminSessionToken(request))) {
-    return NextResponse.json({ authenticated: true, renewed: false }, { headers: noStore })
+  const session = await getAdminSessionDetails(getAdminSessionToken(request))
+  if (session) {
+    if (!adminSessionNeedsExtension(session.expiresAt)) {
+      return NextResponse.json({ authenticated: true, renewed: false }, { headers: noStore })
+    }
+    const rolled = await rollAdminSession(getAdminSessionToken(request))
+    if (!rolled) {
+      return NextResponse.json({ authenticated: true, renewed: false }, { headers: noStore })
+    }
+    const response = NextResponse.json({
+      authenticated: true,
+      renewed: true,
+      email: rolled.email,
+      expiresAt: new Date(rolled.expiresAt * 1000).toISOString(),
+    }, { headers: noStore })
+    response.cookies.set(ADMIN_COOKIE, rolled.token, cookieOptions(ADMIN_SESSION_SECONDS))
+    return response
   }
 
   const deviceToken = getRememberedDeviceToken(request)

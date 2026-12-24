@@ -5,7 +5,7 @@ Owner authentication supports two persistence adapters behind one contract (`lib
 1. **Neon Postgres (preferred; required for serverless and multi-instance hosting).** Selected automatically when no `FX1_AUTH_DATABASE_PATH` is configured and a Postgres URL is present (`POSTGRES_URL`, `DATABASE_URL`, `DATABASE_URL_UNPOOLED` or `POSTGRES_URL_NON_POOLING`, in that order). Tables are created idempotently on first use (`lib/schema.ts`): `fx1_owner_sessions`, `fx1_owner_login_throttle`, `fx1_remembered_devices`, `fx1_owner_auth_events`.
 2. **SQLite on durable local storage (single-host installations and the unit tests).** Selected whenever `FX1_AUTH_DATABASE_PATH` is set to an absolute path.
 
-Both adapters store only a SHA-256 hash of each random session ID and of each remembered-device token. Session cookies are HMAC-signed, HTTP-only, `SameSite=Strict`, expire after 12 hours and are revoked on logout. The login throttle is atomic and applies to the single administrator account, so changing `X-Forwarded-For` cannot reset the counter.
+Both adapters store only a SHA-256 hash of each random session ID and of each remembered-device token. Session cookies are HMAC-signed, HTTP-only, `SameSite=Strict`, last a year with that window rolling forward on activity, and are revoked on logout. The login throttle is atomic and applies to the single administrator account, so changing `X-Forwarded-For` cannot reset the counter.
 
 ## Required configuration
 
@@ -19,7 +19,8 @@ Missing or too-short values fail closed: `isAdminAuthConfigured()` is false and 
 ## Remembered devices and renewal
 
 - Sign-in can opt in to "Remember this device for 30 days". A random token (`fx1_owner_device` cookie, HTTP-only, `SameSite=Strict`) is stored as a SHA-256 hash with its label, user agent and expiry.
-- When the 12-hour session expires, `/api/admin/session/renew` accepts a valid device token, rotates it (single use — the previous token stops working), creates a fresh session and writes `session_renewed` to the audit table.
+- Owner sessions do not expire after 12 hours. Each session is issued for a year; whenever fewer than 30 days remain, any visit to `/api/admin/session` (including the workstation keep-alive while the dashboard is open) or a call to `/api/admin/session/renew` extends the same session record and re-issues the signed cookie for another year. Only sign-out, revocation or the owner not visiting for the full remaining window ends a session.
+- If the session cookie is missing, `/api/admin/session/renew` accepts a valid 30-day device token, rotates it (single use — the previous token stops working), creates a fresh session and writes `session_renewed` to the audit table.
 - Signing out revokes the session **and** the remembered device on that browser, so a signed-out browser cannot renew itself.
 - Administration lists active sessions and remembered devices and can revoke any of them. The current session must be ended with Sign out.
 - Owner records are not deleted for inactivity. Expired session rows older than seven days are pruned when a new session is created.
