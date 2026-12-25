@@ -2,22 +2,29 @@ import { NextRequest, NextResponse } from "next/server.js"
 import { diagnoseShadowcore } from "../../../../lib/shadowcore-client.ts"
 import { describeOwnerIdentityMapping } from "../../../../lib/fx1-account.ts"
 import { OWNER_SESSION_ASSERTION_VERSION, OWNER_SESSION_REVOCATION_PATH } from "../../../../lib/owner-session-assertion.ts"
-import { propagateShadowcoreRevocations, summarizeShadowcoreRevocations } from "../../../../lib/shadowcore-revocations.ts"
+import {
+  listShadowcoreRevocationStatuses,
+  propagateShadowcoreRevocations,
+  summarizeShadowcoreRevocations,
+} from "../../../../lib/shadowcore-revocations.ts"
 import { isSameOrigin, json, requireOwner } from "../../../../lib/api-helpers.ts"
 import { listShadowcoreProbes, recordAuditEvent, recordShadowcoreProbe } from "../../../../lib/workstation-store.ts"
 
 const INTEGRATION_VERSION = "FX1-SERVICE-REQUEST-V1"
 
+// Compared against SHADOWCORE branch feature/shared-ai-engine-white-hacker @ 5be026f.
 const CAPABILITIES = [
-  { id: "service_identity", label: "HEART service validation", endpoint: "GET /api/integrations/white-hacker/v1/auth/verify", permission: "service:verify", exposed: true, note: "Verifies the signed WHITE HACKER service identity before any privileged call." },
-  { id: "service_status", label: "Service availability", endpoint: "GET /api/integrations/white-hacker/v1/status", permission: "service:status:read", exposed: true, note: "Returns availability and a timestamp checked for freshness." },
+  { id: "service_identity", label: "HEART service validation", endpoint: "GET /api/integrations/white-hacker/v1/auth/verify", permission: "service:verify", exposed: true, note: "Verifies the signed WHITE HACKER service identity and effective permissions before any privileged call." },
+  { id: "service_status", label: "Service availability", endpoint: "GET /api/integrations/white-hacker/v1/status", permission: "service:status:read", exposed: true, note: "Returns API process availability (not provider availability) plus a freshness-checked timestamp." },
+  { id: "capabilities", label: "Declared capabilities", endpoint: "GET /api/integrations/white-hacker/v1/capabilities", permission: "service:status:read", exposed: true, note: "Reports the shared-engine capabilities SHADOWCORE declares and the modules it explicitly marks unavailable. Not a provider live probe." },
   { id: "learning_status", label: "MIND learning storage", endpoint: "GET /api/integrations/white-hacker/v1/learning/status", permission: "service:status:read", exposed: true, note: "Reports the governed learning storage state." },
-  { id: "brain_query", label: "BRAIN reasoning", endpoint: "POST /api/integrations/white-hacker/v1/brain/query", permission: "brain:query", exposed: true, note: "Requires this deployment to be enrolled as an FX1 device (FX1_DEVICE_ID / FX1_DEVICE_TOKEN)." },
+  { id: "brain_query", label: "BRAIN reasoning", endpoint: "POST /api/integrations/white-hacker/v1/brain/query", permission: "brain:query", exposed: true, note: "Requires this deployment to be enrolled as an FX1 device (FX1_DEVICE_ID / FX1_DEVICE_TOKEN). Single JSON response; no streaming." },
   { id: "learning_read", label: "Approved knowledge retrieval", endpoint: "POST /api/integrations/white-hacker/v1/learning/read", permission: "learning:read", exposed: true, note: "Requires device credentials." },
-  { id: "device_enrollment", label: "Service-side device enrollment", endpoint: "POST /api/integrations/white-hacker/v1/learning/devices/register", permission: "devices:manage", exposed: false, note: "SHADOWCORE denies service-initiated enrollment (independent account approval required)." },
-  { id: "owner_session_assertion", label: "Signed owner-session assertion", endpoint: "X-FX1-Owner-Assertion (FX1-OWNER-SESSION-V1)", permission: "owner scope", exposed: true, note: "Issued per signed request (short-lived, nonce-bound) after HEART verification; SHADOWCORE HEART enforcement requires the contract extension in docs/OWNER_SESSION_HEART_CONTRACT.md." },
-  { id: "owner_session_revocation", label: "Owner-session revocation propagation", endpoint: `POST ${OWNER_SESSION_REVOCATION_PATH}`, permission: "owner:session:revoke", exposed: false, note: "Queued durably in WHITE HACKER. The current SHADOWCORE branch does not expose this contract endpoint yet." },
+  { id: "device_enrollment", label: "Service-side device enrollment", endpoint: "POST /api/integrations/white-hacker/v1/learning/devices/register", permission: "devices:manage", exposed: false, note: "SHADOWCORE answers 403: independent account approval is required, so enrollment cannot be automated from WHITE HACKER." },
+  { id: "owner_session_assertion", label: "Signed owner-session assertion", endpoint: "X-FX1-Owner-Assertion (FX1-OWNER-SESSION-V1)", permission: "owner scope", exposed: false, note: "Issued per signed request (short-lived, nonce-bound) after HEART verification. SHADOWCORE 5be026f does not consume the assertion yet; see docs/OWNER_SESSION_HEART_CONTRACT.md." },
+  { id: "owner_session_revocation", label: "Owner-session revocation propagation", endpoint: `POST ${OWNER_SESSION_REVOCATION_PATH}`, permission: "owner:session:revoke", exposed: false, note: "Queued durably in WHITE HACKER. SHADOWCORE 5be026f does not expose this contract endpoint, so revocations stay pending until it is deployed." },
   { id: "subsystem_health", label: "Per-organ health", endpoint: "GET /api/health", permission: "operator session", exposed: false, note: "Operator-only endpoint; not exposed to signed service requests." },
+  { id: "vision_audio", label: "EYES / EARS / MOUTH service endpoints", endpoint: "(none)", permission: "—", exposed: false, note: "SHADOWCORE lists vision-api and audio-api as unavailable. EAR/MOUTH run in the browser (Web Speech) and EYES uses local device capture; none use SHADOWCORE." },
 ] as const
 
 export async function GET(request: NextRequest) {
@@ -27,6 +34,7 @@ export async function GET(request: NextRequest) {
 
   const revocationFlush = await propagateShadowcoreRevocations().catch(() => null)
   const revocationSummary = await summarizeShadowcoreRevocations()
+  const revocationRecords = await listShadowcoreRevocationStatuses(25)
   const startedAt = Date.now()
   const diagnostics = await diagnoseShadowcore()
   const durationMs = Date.now() - startedAt
@@ -63,13 +71,14 @@ export async function GET(request: NextRequest) {
     recorded,
     history,
     integrationVersion: INTEGRATION_VERSION,
-    deviceCredentialsConfigured: Boolean(process.env.FX1_DEVICE_ID?.trim() && process.env.FX1_DEVICE_TOKEN?.trim()),
-    capabilities: CAPABILITIES,
+    deviceCredentialsConfigured: diagnostics.deviceCredential.configured,
+    contractCapabilities: CAPABILITIES,
     ownerAuthorization: {
       assertionVersion: OWNER_SESSION_ASSERTION_VERSION,
       heartVerification: diagnostics.verify.state,
       identityMapping: describeOwnerIdentityMapping(),
       revocations: revocationSummary,
+      revocationRecords,
       lastRevocationFlush: revocationFlush
         ? {
             state: revocationFlush.state,

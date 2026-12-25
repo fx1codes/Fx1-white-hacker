@@ -118,6 +118,14 @@ export const WORKSTATION_SCHEMA: readonly string[] = [
     detail JSONB NOT NULL DEFAULT '{}'::jsonb
   )`,
   `CREATE INDEX IF NOT EXISTS fx1_shadowcore_probes_created_idx ON fx1_shadowcore_probes (created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS fx1_shadowcore_config (
+    id TEXT PRIMARY KEY,
+    encrypted_values TEXT NOT NULL,
+    iv TEXT NOT NULL,
+    auth_tag TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by TEXT
+  )`,
   `CREATE TABLE IF NOT EXISTS fx1_preferences (
     owner_email TEXT PRIMARY KEY,
     preferences JSONB NOT NULL DEFAULT '{}'::jsonb,

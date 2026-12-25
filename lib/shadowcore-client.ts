@@ -1,4 +1,4 @@
-import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from "node:crypto"
+import { createHash, randomBytes, sign, type KeyObject } from "node:crypto"
 import {
   OWNER_ASSERTION_HEADER,
   OWNER_SESSION_REVOCATION_PATH,
@@ -7,12 +7,21 @@ import {
   type OwnerSessionContext,
   type OwnerSessionScope,
 } from "./owner-session-assertion.ts"
+import {
+  SHADOWCORE_MANDATORY_PERMISSIONS,
+  evaluateShadowcoreConfig,
+  type ShadowcoreConfigCheck,
+  type ShadowcoreConfigEnvironment,
+  type ShadowcoreConfigEvaluation,
+  type ShadowcorePortalValues,
+} from "./shadowcore-config.ts"
+import { readPortalShadowcoreConfig } from "./shadowcore-config-store.ts"
 
 const SERVICE_ID = "white-hacker"
 const VERIFY_PATH = "/api/integrations/white-hacker/v1/auth/verify"
 const STATUS_PATH = "/api/integrations/white-hacker/v1/status"
+const CAPABILITIES_PATH = "/api/integrations/white-hacker/v1/capabilities"
 const REQUIRED_PERMISSIONS = ["service:verify", "service:status:read"] as const
-const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/
 const DEFAULT_TIMEOUT_MS = 3_000
 const MAX_STATUS_AGE_MS = 90_000
@@ -29,8 +38,7 @@ export type ShadowcoreStatus =
   | { state: "verified"; serviceId: typeof SERVICE_ID; status: "available"; checkedAt: string }
   | { state: "stale"; checkedAt: string }
 
-type ClientEnvironment = {
-  NODE_ENV?: string
+type ClientEnvironment = ShadowcoreConfigEnvironment & {
   SHADOWCORE_ORIGIN?: string
   SHADOWCORE_SERVICE_KEY_ID?: string
   SHADOWCORE_SERVICE_PRIVATE_KEY?: string
@@ -47,12 +55,23 @@ export type ClientOptions = {
   /** Verified WHITE HACKER owner session to propagate as a signed short-lived assertion. */
   ownerSession?: OwnerSessionContext
   onOwnerAssertion?: (claims: OwnerSessionAssertionClaims) => void
+  /** Portal-saved values (already decrypted server-side) used when the environment leaves fields empty. */
+  portalConfig?: ShadowcorePortalValues
+  /** Pre-resolved evaluation, used internally to avoid repeating the portal store lookup. */
+  resolvedEvaluation?: ShadowcoreConfigEvaluation
 }
 
 type ClientConfiguration = {
   origin: URL
   keyId: string
   privateKey: KeyObject
+}
+
+type ResolvedClientConfiguration = {
+  env: ClientEnvironment
+  evaluation: ShadowcoreConfigEvaluation
+  config: ClientConfiguration | null
+  anyPresent: boolean
 }
 
 export type ShadowcoreEndpointResult =
@@ -114,33 +133,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1"
-}
-
-function loadConfiguration(env: ClientEnvironment): ClientConfiguration | null {
-  const originValue = env.SHADOWCORE_ORIGIN?.trim()
-  const keyId = env.SHADOWCORE_SERVICE_KEY_ID?.trim()
-  const privateKeyValue = env.SHADOWCORE_SERVICE_PRIVATE_KEY
-  if (!originValue || !keyId || !privateKeyValue || !KEY_ID_PATTERN.test(keyId)) return null
-
-  try {
-    const origin = new URL(originValue)
-    if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return null
-
-    const localDevelopment =
-      env.NODE_ENV === "development" &&
-      env.SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV === "true" &&
-      isLoopbackHostname(origin.hostname)
-    if (origin.protocol !== "https:" && !(origin.protocol === "http:" && localDevelopment)) return null
-
-    const privateKey = createPrivateKey(privateKeyValue.replace(/\\n/g, "\n"))
-    if (privateKey.type !== "private" || privateKey.asymmetricKeyType !== "ed25519") return null
-
-    return { origin, keyId, privateKey }
-  } catch {
-    return null
+/**
+ * Resolves the effective configuration. Environment variables are authoritative;
+ * portal-saved values (decrypted from the workstation database) fill only what the
+ * environment leaves empty. When a caller passes `env` explicitly (tests, scripts),
+ * the portal store is not consulted unless `portalConfig` is supplied.
+ */
+async function resolveClientConfiguration(options: ClientOptions): Promise<ResolvedClientConfiguration> {
+  const env = (options.env ?? process.env) as ClientEnvironment
+  let evaluation = options.resolvedEvaluation
+  if (!evaluation) {
+    if (options.portalConfig) {
+      evaluation = evaluateShadowcoreConfig(env, options.portalConfig)
+    } else if (options.env) {
+      evaluation = evaluateShadowcoreConfig(env, {})
+    } else {
+      const portal = await readPortalShadowcoreConfig(env)
+      evaluation = evaluateShadowcoreConfig(env, portal.values ?? {})
+    }
   }
+  const { origin, keyId, privateKey } = evaluation.resolved
+  const config: ClientConfiguration | null = origin && keyId && privateKey ? { origin, keyId, privateKey } : null
+  return { env, evaluation, config, anyPresent: evaluation.serviceChannel.anyPresent }
 }
 
 export function canonicalizeShadowcoreRequest(params: {
@@ -296,14 +310,6 @@ async function requestEndpoint(
   }
 }
 
-function hasAnyServiceConfiguration(env: ClientEnvironment): boolean {
-  return Boolean(
-    env.SHADOWCORE_ORIGIN?.trim() ||
-    env.SHADOWCORE_SERVICE_KEY_ID?.trim() ||
-    env.SHADOWCORE_SERVICE_PRIVATE_KEY?.trim(),
-  )
-}
-
 export function isShadowcoreFallbackAllowed(result: ShadowcoreEndpointResult): boolean {
   return result.state === "not_configured" || result.state === "service_unavailable"
 }
@@ -326,8 +332,8 @@ function getCheckedAt(payload: unknown): string | null {
 }
 
 export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promise<ShadowcoreStatus> {
-  const env = options.env ?? process.env
-  const config = loadConfiguration(env)
+  const resolved = await resolveClientConfiguration(options)
+  const config = resolved.config
   if (!config) return { state: "not_configured" }
 
   const requestOptions = {
@@ -336,7 +342,7 @@ export async function fetchShadowcoreStatus(options: ClientOptions = {}): Promis
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
-    env,
+    env: resolved.env,
   }
 
   const verification = await requestEndpoint(config, VERIFY_PATH, requestOptions)
@@ -386,12 +392,35 @@ export type ShadowcoreConfigurationSummary = {
   localInsecureDevAllowed: boolean
 }
 
+export type ShadowcoreCapabilitiesSummary = {
+  state: ShadowcoreCheckState
+  apiVersion: string | null
+  engine: string | null
+  conversation: { endpoint: string; streaming: boolean } | null
+  reasoning: string[]
+  providers: string[]
+  memory: string[]
+  unavailable: string[]
+}
+
+export type ShadowcorePermissionCoverage = {
+  requested: string[]
+  granted: string[] | null
+  missing: string[] | null
+}
+
 export type ShadowcoreDiagnostics = {
   overall: ShadowcoreStatus["state"] | "configuration_error"
   configuration: ShadowcoreConfigurationSummary
+  configurationChecks: ShadowcoreConfigCheck[]
+  publicKeyPem: string | null
+  publicKeyFingerprint: string | null
+  deviceCredential: { configured: boolean; valid: boolean; deviceIdPresent: boolean; tokenPresent: boolean }
+  permissionCoverage: ShadowcorePermissionCoverage
   verify: { state: ShadowcoreCheckState; permissions: string[] | null; keyIdMatches: boolean | null }
   status: { state: ShadowcoreCheckState; checkedAt: string | null }
   learning: { state: ShadowcoreCheckState; storage: string | null }
+  capabilities: ShadowcoreCapabilitiesSummary
   timingMs: number | null
 }
 
@@ -409,6 +438,7 @@ function describeEndpointState(result: ShadowcoreEndpointResult): ShadowcoreChec
   }
 }
 
+/** Environment-only presence summary. Never exposes secret values. */
 export function describeShadowcoreConfiguration(env: ClientEnvironment = process.env): ShadowcoreConfigurationSummary {
   const originValue = env.SHADOWCORE_ORIGIN?.trim()
   let originHost: string | null = null
@@ -429,24 +459,129 @@ export function describeShadowcoreConfiguration(env: ClientEnvironment = process
   }
 }
 
+function summarizeConfiguration(evaluation: ShadowcoreConfigEvaluation, env: ClientEnvironment): ShadowcoreConfigurationSummary {
+  const check = (field: ShadowcoreConfigCheck["field"]) => evaluation.checks.find((entry) => entry.field === field)
+  const origin = evaluation.resolved.origin
+  return {
+    origin: Boolean(check("origin")?.present),
+    keyId: Boolean(check("keyId")?.present),
+    privateKey: Boolean(check("privateKey")?.present),
+    originHost: origin ? origin.host : null,
+    localInsecureDevAllowed: evaluation.resolved.allowInsecureLocalDev && env.NODE_ENV === "development",
+  }
+}
+
+function parseCapabilities(payload: unknown): Omit<ShadowcoreCapabilitiesSummary, "state"> | null {
+  if (!isRecord(payload) || typeof payload.apiVersion !== "string" || typeof payload.engine !== "string") return null
+  const capabilities = payload.capabilities
+  if (!isRecord(capabilities)) return null
+  const conversation = capabilities.conversation
+  if (!isRecord(conversation) || typeof conversation.endpoint !== "string" || typeof conversation.streaming !== "boolean") {
+    return null
+  }
+  const stringList = (value: unknown): string[] | null =>
+    Array.isArray(value) && value.every((item) => typeof item === "string") ? value as string[] : null
+  const reasoning = stringList(capabilities.reasoning)
+  const providers = stringList(capabilities.providers)
+  const memory = stringList(capabilities.memory)
+  const unavailable = stringList(payload.unavailable)
+  if (!reasoning || !providers || !memory || !unavailable) return null
+  return {
+    apiVersion: payload.apiVersion,
+    engine: payload.engine,
+    conversation: { endpoint: conversation.endpoint, streaming: conversation.streaming },
+    reasoning,
+    providers,
+    memory,
+    unavailable,
+  }
+}
+
+/** Signed read-only capabilities probe: reports what SHADOWCORE declares, not provider liveness. */
+export async function fetchShadowcoreCapabilities(options: ClientOptions = {}): Promise<ShadowcoreCapabilitiesSummary> {
+  const resolved = await resolveClientConfiguration(options)
+  const empty: ShadowcoreCapabilitiesSummary = {
+    state: "not_configured",
+    apiVersion: null,
+    engine: null,
+    conversation: null,
+    reasoning: [],
+    providers: [],
+    memory: [],
+    unavailable: [],
+  }
+  if (!resolved.config) {
+    return { ...empty, state: resolved.anyPresent ? "configuration_error" : "not_configured" }
+  }
+  const requestOptions = {
+    fetcher: options.fetcher ?? globalThis.fetch,
+    now: options.now ?? Date.now,
+    nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    env: resolved.env,
+  }
+  const response = await requestEndpoint(resolved.config, CAPABILITIES_PATH, requestOptions)
+  if (response.state !== "response") return { ...empty, state: describeEndpointState(response) }
+  const parsed = parseCapabilities(response.payload)
+  return parsed ? { ...empty, ...parsed, state: "verified" } : { ...empty, state: "rejected" }
+}
+
+function emptyCapabilities(state: ShadowcoreCheckState): ShadowcoreCapabilitiesSummary {
+  return {
+    state,
+    apiVersion: null,
+    engine: null,
+    conversation: null,
+    reasoning: [],
+    providers: [],
+    memory: [],
+    unavailable: [],
+  }
+}
+
+function permissionCoverage(evaluation: ShadowcoreConfigEvaluation, granted: string[] | null): ShadowcorePermissionCoverage {
+  const requested = [...SHADOWCORE_MANDATORY_PERMISSIONS, ...evaluation.resolved.requestedPermissions]
+  return {
+    requested,
+    granted,
+    missing: granted ? requested.filter((permission) => !granted.includes(permission)) : null,
+  }
+}
+
 /**
  * Runs the signed, read-only integration checks (auth verify, service status,
- * learning storage status) without triggering inference. Never returns keys.
+ * learning storage status, declared capabilities) without triggering inference.
+ * Never returns keys or configuration values.
  */
 export async function diagnoseShadowcore(options: ClientOptions = {}): Promise<ShadowcoreDiagnostics> {
-  const env = options.env ?? process.env
-  const configuration = describeShadowcoreConfiguration(env)
-  const config = loadConfiguration(env)
-  const emptyDiagnostics = (overall: ShadowcoreDiagnostics["overall"]): ShadowcoreDiagnostics => ({
+  const resolved = await resolveClientConfiguration(options)
+  const { evaluation, env } = resolved
+  const configuration = summarizeConfiguration(evaluation, env)
+  const deviceCredential = {
+    configured: evaluation.deviceCredential.configured,
+    valid: evaluation.deviceCredential.valid,
+    deviceIdPresent: Boolean(evaluation.checks.find((check) => check.field === "deviceId")?.present),
+    tokenPresent: Boolean(evaluation.checks.find((check) => check.field === "deviceToken")?.present),
+  }
+  const emptyDiagnostics = (overall: ShadowcoreDiagnostics["overall"], verifyState: ShadowcoreCheckState): ShadowcoreDiagnostics => ({
     overall,
     configuration,
-    verify: { state: overall === "not_configured" ? "not_configured" : "configuration_error", permissions: null, keyIdMatches: null },
+    configurationChecks: evaluation.checks,
+    publicKeyPem: evaluation.publicKeyPem,
+    publicKeyFingerprint: evaluation.publicKeyFingerprint,
+    deviceCredential,
+    permissionCoverage: permissionCoverage(evaluation, null),
+    verify: { state: verifyState, permissions: null, keyIdMatches: null },
     status: { state: "not_configured", checkedAt: null },
     learning: { state: "not_configured", storage: null },
+    capabilities: emptyCapabilities("not_configured"),
     timingMs: null,
   })
+  const config = resolved.config
   if (!config) {
-    return emptyDiagnostics(hasAnyServiceConfiguration(env) ? "configuration_error" : "not_configured")
+    return evaluation.serviceChannel.anyPresent
+      ? emptyDiagnostics("configuration_error", "configuration_error")
+      : emptyDiagnostics("not_configured", "not_configured")
   }
 
   const timing: { value: number | null } = { value: null }
@@ -477,11 +612,20 @@ export async function diagnoseShadowcore(options: ClientOptions = {}): Promise<S
   const statusState: ShadowcoreCheckState = statusResponse.state === "response"
     ? (checkedAt ? "verified" : "rejected")
     : describeEndpointState(statusResponse)
-  const learningResponse = await callShadowcoreLearning("learning/status", undefined, options)
+  const learningResponse = await callShadowcoreLearning("learning/status", undefined, { ...options, resolvedEvaluation: evaluation })
   const learningState: ShadowcoreCheckState = learningResponse.state === "response" ? "verified" : describeEndpointState(learningResponse)
   const learningStorage = learningResponse.state === "response" && isRecord(learningResponse.payload) && typeof learningResponse.payload.learningStorage === "string"
     ? learningResponse.payload.learningStorage
     : null
+
+  const capabilitiesResponse = await requestEndpoint(config, CAPABILITIES_PATH, requestOptions)
+  const capabilitiesState = capabilitiesResponse.state === "response" ? "verified" : describeEndpointState(capabilitiesResponse)
+  const parsedCapabilities = capabilitiesResponse.state === "response" ? parseCapabilities(capabilitiesResponse.payload) : null
+  const capabilities: ShadowcoreCapabilitiesSummary = capabilitiesResponse.state !== "response"
+    ? emptyCapabilities(capabilitiesState)
+    : parsedCapabilities
+      ? { ...parsedCapabilities, state: "verified" }
+      : emptyCapabilities("rejected")
 
   let overall: ShadowcoreDiagnostics["overall"]
   if (!verifyOk) {
@@ -498,9 +642,15 @@ export async function diagnoseShadowcore(options: ClientOptions = {}): Promise<S
   return {
     overall,
     configuration,
+    configurationChecks: evaluation.checks,
+    publicKeyPem: evaluation.publicKeyPem,
+    publicKeyFingerprint: evaluation.publicKeyFingerprint,
+    deviceCredential,
+    permissionCoverage: permissionCoverage(evaluation, verifyOk ? permissions : null),
     verify: { state: verifyOk ? "verified" : verifyState === "verified" ? "rejected" : verifyState, permissions, keyIdMatches },
     status: { state: statusState, checkedAt },
     learning: { state: learningState, storage: learningStorage },
+    capabilities,
     timingMs: timing.value,
   }
 }
@@ -510,9 +660,9 @@ export async function callShadowcoreLearning(
   payload?: Record<string, unknown>,
   options: ClientOptions = {},
 ): Promise<ShadowcoreEndpointResult> {
-  const env = options.env ?? process.env
-  const config = loadConfiguration(env)
-  if (!config) return hasAnyServiceConfiguration(env)
+  const resolved = await resolveClientConfiguration(options)
+  const config = resolved.config
+  if (!config) return resolved.anyPresent
     ? { state: "configuration_error" }
     : { state: "not_configured" }
   const requestOptions = {
@@ -521,7 +671,7 @@ export async function callShadowcoreLearning(
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
-    env,
+    env: resolved.env,
     ownerSession: OWNER_SCOPE_BY_ENDPOINT[endpoint] ? options.ownerSession : undefined,
     onOwnerAssertion: options.onOwnerAssertion,
   }
@@ -567,10 +717,10 @@ export async function verifyShadowcoreHeartAuthorization(
   permission: OwnerSessionScope,
   options: ClientOptions = {},
 ): Promise<ShadowcoreHeartAuthorizationResult> {
-  const env = options.env ?? process.env
-  const config = loadConfiguration(env)
+  const resolved = await resolveClientConfiguration(options)
+  const config = resolved.config
   if (!config) {
-    return { state: hasAnyServiceConfiguration(env) ? "configuration_error" : "not_configured", permission }
+    return { state: resolved.anyPresent ? "configuration_error" : "not_configured", permission }
   }
   const requestOptions = {
     fetcher: options.fetcher ?? globalThis.fetch,
@@ -578,7 +728,7 @@ export async function verifyShadowcoreHeartAuthorization(
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
-    env,
+    env: resolved.env,
     ownerSession: options.ownerSession,
     onOwnerAssertion: options.onOwnerAssertion,
   }
@@ -621,9 +771,9 @@ export async function callShadowcoreOwnerRevocation(
   payload: Record<string, unknown>,
   options: ClientOptions = {},
 ): Promise<ShadowcoreEndpointResult> {
-  const env = options.env ?? process.env
-  const config = loadConfiguration(env)
-  if (!config) return hasAnyServiceConfiguration(env)
+  const resolved = await resolveClientConfiguration(options)
+  const config = resolved.config
+  if (!config) return resolved.anyPresent
     ? { state: "configuration_error" }
     : { state: "not_configured" }
   const requestOptions = {
@@ -632,7 +782,7 @@ export async function callShadowcoreOwnerRevocation(
     nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     onTiming: options.onTiming,
-    env,
+    env: resolved.env,
   }
   return requestEndpoint(config, OWNER_SESSION_REVOCATION_PATH, requestOptions, "POST", payload)
 }

@@ -13,7 +13,8 @@
     "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts",
     "start": "next start",
     "lint": "eslint --ignore-pattern .pytest_cache --ignore-pattern .venv --ignore-pattern .venv-kali --ignore-pattern .next",
-    "auth:hash-password": "node scripts/hash-admin-password.mjs"
+    "auth:hash-password": "node scripts/hash-admin-password.mjs",
+    "shadowcore:keygen": "node scripts/generate-shadowcore-key.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

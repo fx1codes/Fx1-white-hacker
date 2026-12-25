@@ -3,9 +3,32 @@
 import useSWR from "swr"
 import { RefreshCw, ShieldCheck } from "lucide-react"
 import { swrFetcher } from "@/lib/client-api"
+import { ShadowcoreConfiguration, type ShadowcoreConfigCheck } from "@/components/shadowcore-configuration"
 import { ErrorNote, KeyValue, Notice, Panel, StatusBadge, formatDate, formatRelative, primaryButtonClass, type Tone } from "@/components/ui/primitives"
 
 type CheckState = "verified" | "not_configured" | "configuration_error" | "authentication_failed" | "permission_denied" | "endpoint_missing" | "rate_limited" | "unavailable" | "rejected"
+
+type DeclaredCapabilities = {
+  state: CheckState
+  apiVersion: string | null
+  engine: string | null
+  conversation: { endpoint: string; streaming: boolean } | null
+  reasoning: string[]
+  providers: string[]
+  memory: string[]
+  unavailable: string[]
+}
+
+type RevocationRecord = {
+  id: string
+  subjectType: "owner_session" | "remembered_device" | "device"
+  status: "pending" | "delivered" | "failed"
+  attempts: number
+  lastAttemptAt: string | null
+  lastError: string | null
+  revokedAt: string
+  deliveredAt: string | null
+}
 
 type Diagnostics = {
   overall: string
@@ -16,18 +39,39 @@ type Diagnostics = {
   integrationVersion: string
   deviceCredentialsConfigured: boolean
   configuration: { origin: boolean; keyId: boolean; privateKey: boolean; originHost: string | null; localInsecureDevAllowed: boolean }
+  configurationChecks: ShadowcoreConfigCheck[]
+  publicKeyPem: string | null
+  publicKeyFingerprint: string | null
+  deviceCredential: { configured: boolean; valid: boolean; deviceIdPresent: boolean; tokenPresent: boolean }
+  permissionCoverage: { requested: string[]; granted: string[] | null; missing: string[] | null }
   verify: { state: CheckState; permissions: string[] | null; keyIdMatches: boolean | null }
   status: { state: CheckState; checkedAt: string | null }
   learning: { state: CheckState; storage: string | null }
-  capabilities: ReadonlyArray<{ id: string; label: string; endpoint: string; permission: string; exposed: boolean; note: string }>
+  capabilities: DeclaredCapabilities
+  contractCapabilities: ReadonlyArray<{ id: string; label: string; endpoint: string; permission: string; exposed: boolean; note: string }>
   history: Array<{ id: number; createdAt: string; state: string; verifyState: string | null; statusState: string | null; learningState: string | null; durationMs: number | null }>
   ownerAuthorization?: {
     assertionVersion: string
     heartVerification: string
     identityMapping: { accountId: string | null; accountSource: string; deviceConfigured: boolean }
     revocations: { total: number; pending: number; delivered: number; failed: number; lastError: string | null }
+    revocationRecords: RevocationRecord[]
     lastRevocationFlush: { state: string; attempted: number; deliveredThisRun: number }
   }
+}
+
+type EnginePayload = { status?: string; version?: string; detail?: string; code?: string }
+
+const revocationStatusTone: Record<RevocationRecord["status"], Tone> = {
+  pending: "warn",
+  delivered: "ok",
+  failed: "danger",
+}
+
+const revocationSubjectLabel: Record<RevocationRecord["subjectType"], string> = {
+  owner_session: "Owner session",
+  remembered_device: "Remembered device",
+  device: "Enrolled device",
 }
 
 type Deployment = {
@@ -66,6 +110,8 @@ const labelFor: Record<string, string> = {
 export function SettingsIntegrations() {
   const { data, error, isLoading, mutate, isValidating } = useSWR<Diagnostics>("/api/shadowcore/diagnostics", swrFetcher)
   const { data: deployment } = useSWR<Deployment>("/api/overview", swrFetcher)
+  const { data: engine, error: engineError } = useSWR<EnginePayload>("/api/engine/status", swrFetcher, { refreshInterval: 30_000 })
+  const engineReady = engine?.status === "ready"
 
   async function runProbe() {
     await mutate()
@@ -114,10 +160,32 @@ export function SettingsIntegrations() {
               <KeyValue label="Granted permissions">{data.verify.permissions && data.verify.permissions.length > 0 ? <span className="font-mono text-xs">{data.verify.permissions.join(", ")}</span> : "—"}</KeyValue>
               <KeyValue label="Status timestamp">{data.status.checkedAt ? formatDate(data.status.checkedAt) : "—"}</KeyValue>
               <KeyValue label="Learning storage">{data.learning.storage ?? "—"}</KeyValue>
-              <KeyValue label="FX1 device credential">{data.deviceCredentialsConfigured ? "configured" : "not configured"}</KeyValue>
+              <KeyValue label="FX1 device credential">{data.deviceCredential?.valid ? "configured (valid format)" : data.deviceCredentialsConfigured ? "configured" : "not configured"}</KeyValue>
+              <KeyValue label="Declared capabilities">
+                {data.capabilities?.state === "verified"
+                  ? `${data.capabilities.engine} · API ${data.capabilities.apiVersion}`
+                  : labelFor[data.capabilities?.state ?? "not_configured"] ?? data.capabilities?.state}
+              </KeyValue>
+              <KeyValue label="Permission coverage">
+                {data.permissionCoverage?.granted
+                  ? `${data.permissionCoverage.granted.length} granted · ${data.permissionCoverage.missing?.length ?? 0} missing`
+                  : "—"}
+              </KeyValue>
               <KeyValue label="Owner assertion">{data.ownerAuthorization ? `${data.ownerAuthorization.assertionVersion} · mapping ${data.ownerAuthorization.identityMapping.accountSource}` : "—"}</KeyValue>
               <KeyValue label="Owner revocations">{data.ownerAuthorization ? `${data.ownerAuthorization.revocations.pending} pending · ${data.ownerAuthorization.revocations.delivered} delivered · ${data.ownerAuthorization.revocations.failed} failed` : "—"}</KeyValue>
             </dl>
+            {data.capabilities?.state === "verified" ? (
+              <p className="text-[11px] leading-5 text-muted">
+                SHADOWCORE declares providers {data.capabilities.providers.join(", ") || "none"} · memory {data.capabilities.memory.join(", ") || "none"}
+                {data.capabilities.conversation ? ` · conversation ${data.capabilities.conversation.endpoint} (streaming: ${data.capabilities.conversation.streaming ? "yes" : "no"})` : ""}.
+                {" "}Unavailable through this contract: {data.capabilities.unavailable.join(", ") || "none declared"}. A verified capabilities response is a declaration, not a provider live probe.
+              </p>
+            ) : null}
+            {data.permissionCoverage?.missing && data.permissionCoverage.missing.length > 0 ? (
+              <Notice tone="warn">
+                HEART does not grant the requested scopes: <span className="font-mono">{data.permissionCoverage.missing.join(", ")}</span>. Those calls will be denied until SHADOWCORE grants them.
+              </Notice>
+            ) : null}
             {data.ownerAuthorization ? (
               <p className="text-[11px] leading-5 text-muted">
                 Owner assertions are signed per privileged request after HEART verification ({data.ownerAuthorization.heartVerification}). Revocation propagation flush: {data.ownerAuthorization.lastRevocationFlush.state} ({data.ownerAuthorization.lastRevocationFlush.deliveredThisRun} delivered this run).{data.ownerAuthorization.revocations.lastError ? ` Last queue error: ${data.ownerAuthorization.revocations.lastError}.` : ""}
@@ -140,6 +208,59 @@ export function SettingsIntegrations() {
         ) : null}
       </Panel>
 
+      <ShadowcoreConfiguration onSaved={() => void mutate()} />
+
+      <Panel
+        title="Owner revocation outbox"
+        description="Revocations are written locally first, then delivered to the SHADOWCORE contract endpoint. A record is marked delivered only after SHADOWCORE confirms receipt."
+      >
+        {data?.ownerAuthorization ? (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted">
+              <span><strong className="text-foreground">{data.ownerAuthorization.revocations.pending}</strong> pending</span>
+              <span><strong className="text-foreground">{data.ownerAuthorization.revocations.delivered}</strong> delivered</span>
+              <span><strong className="text-foreground">{data.ownerAuthorization.revocations.failed}</strong> failed</span>
+              <span>Last flush: {data.ownerAuthorization.lastRevocationFlush.state} ({data.ownerAuthorization.lastRevocationFlush.attempted} attempted, {data.ownerAuthorization.lastRevocationFlush.deliveredThisRun} delivered)</span>
+            </div>
+            {(data.ownerAuthorization.revocationRecords?.length ?? 0) === 0 ? (
+              <p className="text-xs text-muted">No revocations have been queued.</p>
+            ) : (
+              <div className="fx-scroll overflow-x-auto">
+                <table className="w-full min-w-[34rem] border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-line text-[10px] uppercase tracking-[0.16em] text-muted">
+                      <th className="py-2 pr-3 font-semibold">Subject</th>
+                      <th className="py-2 pr-3 font-semibold">Revoked at</th>
+                      <th className="py-2 pr-3 font-semibold">Attempts</th>
+                      <th className="py-2 pr-3 font-semibold">Last result</th>
+                      <th className="py-2 font-semibold">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.ownerAuthorization.revocationRecords.map((record) => (
+                      <tr key={record.id} className="border-b border-line/60 align-top">
+                        <td className="py-2.5 pr-3 text-foreground">{revocationSubjectLabel[record.subjectType] ?? record.subjectType}</td>
+                        <td className="py-2.5 pr-3 text-muted">{formatDate(record.revokedAt)}</td>
+                        <td className="py-2.5 pr-3 text-muted">{record.attempts}</td>
+                        <td className="py-2.5 pr-3 font-mono text-[10px] text-muted">{record.lastError ?? (record.deliveredAt ? `delivered ${formatDate(record.deliveredAt)}` : "not attempted")}</td>
+                        <td className="py-2.5">
+                          <StatusBadge tone={revocationStatusTone[record.status] ?? "neutral"}>{record.status}</StatusBadge>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className="text-[11px] leading-5 text-muted">
+              SHADOWCORE 5be026f exposes no owner-session revocation endpoint, so owner-session and remembered-device revocations remain queued (pending). The deployment device endpoint /learning/devices/revoke targets SHADOWCORE account devices, not WHITE HACKER local devices, so it is not used for these records. No revocation is discarded or reactivated.
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-muted">Revocation status is unavailable until diagnostics load.</p>
+        )}
+      </Panel>
+
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
         <Panel title="Signed integration contract" description="Endpoints exposed by SHADOWCORE to the white-hacker service identity.">
           <div className="fx-scroll overflow-x-auto">
@@ -153,7 +274,7 @@ export function SettingsIntegrations() {
                 </tr>
               </thead>
               <tbody>
-                {data?.capabilities.map((capability) => (
+                {data?.contractCapabilities.map((capability) => (
                   <tr key={capability.id} className="border-b border-line/60 align-top">
                     <td className="py-3 pr-3">
                       <p className="font-medium text-foreground">{capability.label}</p>
@@ -175,22 +296,22 @@ export function SettingsIntegrations() {
         </Panel>
 
         <div className="flex flex-col gap-5">
-          <Panel title="Environment configuration" description="Names only — secret values never leave the server.">
-            <ul className="flex flex-col gap-2 text-xs">
-              {[
-                ["SHADOWCORE_ORIGIN", data?.configuration.origin],
-                ["SHADOWCORE_SERVICE_KEY_ID", data?.configuration.keyId],
-                ["SHADOWCORE_SERVICE_PRIVATE_KEY", data?.configuration.privateKey],
-                ["FX1_DEVICE_ID + FX1_DEVICE_TOKEN", data?.deviceCredentialsConfigured],
-              ].map(([name, present]) => (
-                <li key={String(name)} className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
-                  <span className="font-mono text-[11px] text-foreground">{name}</span>
-                  <StatusBadge tone={present ? "ok" : "neutral"}>{present ? "Set" : "Missing"}</StatusBadge>
-                </li>
-              ))}
-            </ul>
+          <Panel title="Local Python engine" description="Optional local defensive service. Not required for the SHADOWCORE connection.">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-foreground">{engineReady ? `Ready · v${engine?.version ?? "?"}` : "Unavailable"}</p>
+                <p className="mt-1 text-[11px] leading-5 text-muted">
+                  {engineReady
+                    ? "Authenticated health check succeeded on the configured engine origin."
+                    : engineError instanceof Error
+                      ? engineError.message
+                      : "Checking the engine health endpoint…"}
+                </p>
+              </div>
+              <StatusBadge tone={engineReady ? "ok" : engineError ? "warn" : "neutral"}>{engineReady ? "Ready" : "Unavailable"}</StatusBadge>
+            </div>
             <p className="mt-3 text-[11px] leading-5 text-muted">
-              Production requires HTTPS. Plain HTTP is accepted only for loopback development with SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV=true. Provision the matching public key in SHADOWCORE through an authenticated human administrator.
+              The engine binds to 127.0.0.1:8765 and cannot run inside the Vercel serverless runtime. On a persistent host run <span className="font-mono">python -m engine</span> with FX1_LOCAL_API_TOKEN, then set FX1_ENGINE_URL (or enter both values in the activation checklist above). Vercel deployments report &quot;external runtime required&quot; instead of simulating availability.
             </p>
           </Panel>
 
