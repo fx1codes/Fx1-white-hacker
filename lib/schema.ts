@@ -140,4 +140,31 @@ export const WORKSTATION_SCHEMA: readonly string[] = [
     delivered_at TIMESTAMPTZ
   )`,
   `CREATE INDEX IF NOT EXISTS fx1_shadowcore_revocations_status_idx ON fx1_shadowcore_revocations (status, created_at)`,
+
+  /* Registered-device session credentials and companion telemetry (additive). */
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS device_token_hash TEXT`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS device_token_issued_at TIMESTAMPTZ`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS device_token_expires_at TIMESTAMPTZ`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS heartbeat_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS companion_version TEXT`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS capabilities JSONB NOT NULL DEFAULT '{}'::jsonb`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS push_registered BOOLEAN NOT NULL DEFAULT FALSE`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS push_token TEXT`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS last_heartbeat JSONB`,
+  `CREATE TABLE IF NOT EXISTS fx1_device_actions (
+    id UUID PRIMARY KEY,
+    device_id UUID NOT NULL REFERENCES fx1_devices(id) ON DELETE CASCADE,
+    owner_email TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    message TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    delivered_at TIMESTAMPTZ,
+    responded_at TIMESTAMPTZ,
+    result JSONB,
+    created_by TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS fx1_device_actions_device_idx ON fx1_device_actions (device_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS fx1_device_actions_status_idx ON fx1_device_actions (status, expires_at)`,
 ]

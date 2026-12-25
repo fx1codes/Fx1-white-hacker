@@ -1,14 +1,27 @@
 import { randomUUID } from "node:crypto"
 import { ensureWorkstationSchema, getDatabase, isDatabaseConfigured, type SqlClient } from "./db.ts"
 import {
+  DEVICE_ACTION_TTL_SECONDS,
   PAIRING_MAX_ATTEMPTS,
   PAIRING_TTL_SECONDS,
+  deviceSessionExpiry,
+  deviceTokenMatches,
+  generateDeviceToken,
   generatePairingCode,
+  hashDeviceToken,
   hashPairingCode,
+  isDeviceActionType,
   isDeviceKey,
   pairingCodeMatches,
+  validateDeviceActionInput,
+  validateDeviceActionResponse,
   validateDeviceInput,
   validateDevicePublicKey,
+  validateHeartbeatInput,
+  validateVoiceTranscript,
+  type DeviceActionStatus,
+  type DeviceActionType,
+  type DeviceCapabilities,
   type DeviceInput,
   type DevicePlatform,
   type DeviceStatus,
@@ -123,6 +136,14 @@ export type DeviceRecord = {
   revokedAt: string | null
   notes: string | null
   pairing: { pending: boolean; expiresAt: string | null; attempts: number } | null
+  hasCredential: boolean
+  credentialIssuedAt: string | null
+  credentialExpiresAt: string | null
+  heartbeatCount: number
+  companionVersion: string
+  capabilities: DeviceCapabilities
+  pushRegistered: boolean
+  lastHeartbeat: Record<string, unknown> | null
 }
 
 type DeviceRow = Record<string, unknown>
@@ -148,6 +169,14 @@ function mapDevice(row: DeviceRow): DeviceRecord {
     revokedAt: isoOrNull(row.revoked_at),
     notes: row.notes === null || row.notes === undefined ? null : String(row.notes),
     pairing: null,
+    hasCredential: Boolean(row.device_token_hash),
+    credentialIssuedAt: isoOrNull(row.device_token_issued_at),
+    credentialExpiresAt: isoOrNull(row.device_token_expires_at),
+    heartbeatCount: Number(row.heartbeat_count ?? 0),
+    companionVersion: String(row.companion_version ?? ""),
+    capabilities: asRecord(row.capabilities) as DeviceCapabilities,
+    pushRegistered: Boolean(row.push_registered),
+    lastHeartbeat: row.last_heartbeat === null || row.last_heartbeat === undefined ? null : asRecord(row.last_heartbeat),
   }
 }
 
@@ -286,7 +315,9 @@ export async function revokeDevice(
   const sql = await db()
   const rows = await sql.query(
     `UPDATE fx1_devices
-     SET status = 'revoked', revoked_at = now(), permission_profile = 'none', updated_at = now()
+     SET status = 'revoked', revoked_at = now(), permission_profile = 'none', updated_at = now(),
+         device_token_hash = NULL, device_token_issued_at = NULL, device_token_expires_at = NULL,
+         push_registered = FALSE, push_token = NULL
      WHERE id = $1 AND owner_email = $2 AND status <> 'revoked'
      RETURNING *`,
     [deviceId, ownerEmail],
@@ -297,11 +328,16 @@ export async function revokeDevice(
      WHERE device_id = $1 AND owner_email = $2 AND consumed_at IS NULL`,
     [deviceId, ownerEmail],
   )
+  await sql.query(
+    `UPDATE fx1_device_actions SET status = 'cancelled', responded_at = now()
+     WHERE device_id = $1 AND owner_email = $2 AND status = 'pending'`,
+    [deviceId, ownerEmail],
+  )
   return { ok: true, device: mapDevice(rows[0]) }
 }
 
 export type EnrollmentResult =
-  | { ok: true; deviceId: string; status: "paired"; pairedAt: string }
+  | { ok: true; deviceId: string; status: "paired"; pairedAt: string; deviceToken: string; tokenExpiresAt: string }
   | { ok: false; reason: "invalid_request" | "invalid_or_expired_code" | "rate_limited" | "already_paired" }
 
 /**
@@ -353,18 +389,352 @@ export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
     return { ok: false, reason: "invalid_or_expired_code" }
   }
 
+  const deviceToken = generateDeviceToken()
+  const now = Date.now()
+  const tokenExpiresAt = deviceSessionExpiry(now, now)
   const updated = await sql.query(
     `UPDATE fx1_devices
      SET status = 'paired', paired_at = now(), last_seen_at = now(), updated_at = now(),
          public_key = COALESCE($1, public_key),
-         os_version = CASE WHEN $2 <> '' THEN $2 ELSE os_version END
-     WHERE id = $3 AND status = 'awaiting_pairing'
+         os_version = CASE WHEN $2 <> '' THEN $2 ELSE os_version END,
+         device_token_hash = $3, device_token_issued_at = now(), device_token_expires_at = $4
+     WHERE id = $5 AND status = 'awaiting_pairing'
      RETURNING id, paired_at`,
-    [publicKey.value, osVersion, String(device.id)],
+    [publicKey.value, osVersion, hashDeviceToken(deviceToken), tokenExpiresAt, String(device.id)],
   ) as DeviceRow[]
   await sql.query(`UPDATE fx1_device_pairing_challenges SET consumed_at = now() WHERE id = $1`, [challengeId])
   if (updated.length === 0) return { ok: false, reason: "already_paired" }
-  return { ok: true, deviceId: String(updated[0].id), status: "paired", pairedAt: iso(updated[0].paired_at) }
+  return {
+    ok: true,
+    deviceId: String(updated[0].id),
+    status: "paired",
+    pairedAt: iso(updated[0].paired_at),
+    deviceToken,
+    tokenExpiresAt,
+  }
+}
+
+/* ------------------------------------------- enrolled device authentication */
+
+export type DeviceAuthResult =
+  | { ok: true; device: DeviceRecord; row: DeviceRow }
+  | { ok: false; reason: "invalid_or_expired_credential" }
+
+/**
+ * Device-side authentication. The device presents its device key (public id)
+ * plus the bearer credential issued once at enrollment. Only the SHA-256 hash
+ * is stored, so a database read never yields a usable credential.
+ */
+async function authenticateDeviceRecord(deviceKey: unknown, token: unknown): Promise<DeviceAuthResult> {
+  if (!isDeviceKey(deviceKey) || typeof token !== "string") return { ok: false, reason: "invalid_or_expired_credential" }
+  const sql = await db()
+  const rows = await sql.query(`SELECT * FROM fx1_devices WHERE device_key = $1`, [deviceKey]) as DeviceRow[]
+  if (rows.length === 0) return { ok: false, reason: "invalid_or_expired_credential" }
+  const row = rows[0]
+  if (String(row.status) === "revoked") return { ok: false, reason: "invalid_or_expired_credential" }
+  if (!deviceTokenMatches(token, row.device_token_hash)) return { ok: false, reason: "invalid_or_expired_credential" }
+  const expiresAt = row.device_token_expires_at ? Date.parse(iso(row.device_token_expires_at)) : 0
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return { ok: false, reason: "invalid_or_expired_credential" }
+  return { ok: true, device: mapDevice(row), row }
+}
+
+export function extractDeviceCredential(request: Request): { deviceKey: string | null; token: string | null } {
+  const authorization = request.headers.get("authorization") ?? ""
+  const match = /^Bearer\s+(\S+)$/i.exec(authorization)
+  return { deviceKey: request.headers.get("x-device-key"), token: match ? match[1] : null }
+}
+
+export type DeviceActionRecord = {
+  id: string
+  deviceId: string
+  actionType: DeviceActionType
+  message: string | null
+  status: DeviceActionStatus
+  createdAt: string
+  expiresAt: string
+  deliveredAt: string | null
+  respondedAt: string | null
+  result: Record<string, unknown> | null
+}
+
+function mapAction(row: DeviceRow, now = Date.now()): DeviceActionRecord {
+  const rawStatus = String(row.status) as DeviceActionStatus
+  const expiresAt = iso(row.expires_at)
+  const status: DeviceActionStatus = rawStatus === "pending" && Date.parse(expiresAt) <= now ? "expired" : rawStatus
+  return {
+    id: String(row.id),
+    deviceId: String(row.device_id),
+    actionType: String(row.action_type) as DeviceActionType,
+    message: row.message === null || row.message === undefined ? null : String(row.message),
+    status,
+    createdAt: iso(row.created_at),
+    expiresAt,
+    deliveredAt: isoOrNull(row.delivered_at),
+    respondedAt: isoOrNull(row.responded_at),
+    result: row.result === null || row.result === undefined ? null : asRecord(row.result),
+  }
+}
+
+export type HeartbeatResult =
+  | { ok: true; device: DeviceRecord; authorized: boolean; pendingActions: DeviceActionRecord[]; tokenExpiresAt: string }
+  | { ok: false; reason: "invalid_or_expired_credential" | "invalid_request" | "not_enrolled" }
+
+export async function recordDeviceHeartbeat(deviceKey: unknown, token: unknown, input: unknown): Promise<HeartbeatResult> {
+  const validated = validateHeartbeatInput(input)
+  if (!validated.ok) return { ok: false, reason: "invalid_request" }
+  const auth = await authenticateDeviceRecord(deviceKey, token)
+  if (!auth.ok) return { ok: false, reason: "invalid_or_expired_credential" }
+  if (auth.device.status !== "paired" && auth.device.status !== "authorized") return { ok: false, reason: "not_enrolled" }
+
+  const sql = await db()
+  const now = Date.now()
+  const issuedAtMs = auth.row.device_token_issued_at ? Date.parse(iso(auth.row.device_token_issued_at)) : now
+  const tokenExpiresAt = deviceSessionExpiry(Number.isFinite(issuedAtMs) ? issuedAtMs : now, now)
+  const heartbeat = validated.value
+  const reported = {
+    reportedAt: new Date(now).toISOString(),
+    appVersion: heartbeat.appVersion,
+    osVersion: heartbeat.osVersion,
+    network: heartbeat.network,
+    capabilities: heartbeat.capabilities,
+    pushRegistered: heartbeat.pushToken !== null,
+  }
+  const updated = await sql.query(
+    `UPDATE fx1_devices
+     SET last_seen_at = now(), heartbeat_count = heartbeat_count + 1, updated_at = now(),
+         companion_version = $1,
+         capabilities = $2::jsonb,
+         last_heartbeat = $3::jsonb,
+         os_version = CASE WHEN $4 <> '' THEN $4 ELSE os_version END,
+         push_token = COALESCE($5, push_token),
+         push_registered = CASE WHEN $5 IS NOT NULL THEN TRUE ELSE push_registered END,
+         device_token_expires_at = $6
+     WHERE id = $7 AND status IN ('paired', 'authorized')
+     RETURNING *`,
+    [
+      heartbeat.appVersion,
+      JSON.stringify(heartbeat.capabilities),
+      JSON.stringify(reported),
+      heartbeat.osVersion,
+      heartbeat.pushToken,
+      tokenExpiresAt,
+      auth.device.id,
+    ],
+  ) as DeviceRow[]
+  if (updated.length === 0) return { ok: false, reason: "not_enrolled" }
+  const device = mapDevice(updated[0])
+  const authorized = device.status === "authorized"
+
+  const pendingActions: DeviceActionRecord[] = []
+  if (authorized && device.permissionProfile === "standard") {
+    const rows = await sql.query(
+      `SELECT * FROM fx1_device_actions
+       WHERE device_id = $1 AND status = 'pending' AND expires_at > now()
+       ORDER BY created_at ASC LIMIT 3`,
+      [device.id],
+    ) as DeviceRow[]
+    for (const row of rows) {
+      pendingActions.push(mapAction(row, now))
+      if (!row.delivered_at) {
+        await sql.query(`UPDATE fx1_device_actions SET delivered_at = now() WHERE id = $1 AND delivered_at IS NULL`, [String(row.id)])
+      }
+    }
+  }
+  return { ok: true, device, authorized, pendingActions, tokenExpiresAt }
+}
+
+export async function revokeDeviceSession(
+  deviceKey: unknown,
+  token: unknown,
+): Promise<{ ok: true; deviceId: string } | { ok: false; reason: "invalid_or_expired_credential" }> {
+  const auth = await authenticateDeviceRecord(deviceKey, token)
+  if (!auth.ok) return { ok: false, reason: "invalid_or_expired_credential" }
+  const sql = await db()
+  await sql.query(
+    `UPDATE fx1_devices
+     SET status = 'awaiting_pairing', paired_at = NULL, authorized_at = NULL, last_seen_at = NULL,
+         permission_profile = 'none', authorization_source = NULL, heart_authorization = 'not_requested',
+         device_token_hash = NULL, device_token_issued_at = NULL, device_token_expires_at = NULL,
+         push_registered = FALSE, push_token = NULL, updated_at = now()
+     WHERE id = $1`,
+    [auth.device.id],
+  )
+  await sql.query(
+    `UPDATE fx1_device_actions SET status = 'cancelled', responded_at = now()
+     WHERE device_id = $1 AND status = 'pending'`,
+    [auth.device.id],
+  )
+  return { ok: true, deviceId: auth.device.id }
+}
+
+export async function recordDeviceVoiceTranscript(
+  deviceKey: unknown,
+  token: unknown,
+  input: unknown,
+): Promise<{ ok: true } | { ok: false; reason: "invalid_or_expired_credential" | "invalid_request" | "not_authorized" }> {
+  const validated = validateVoiceTranscript(input)
+  if (!validated.ok) return { ok: false, reason: "invalid_request" }
+  const auth = await authenticateDeviceRecord(deviceKey, token)
+  if (!auth.ok) return { ok: false, reason: "invalid_or_expired_credential" }
+  if (auth.device.status !== "authorized" || auth.device.permissionProfile !== "standard") {
+    return { ok: false, reason: "not_authorized" }
+  }
+  await recordAuditEvent({
+    actor: `device:${auth.device.id}`,
+    category: "device",
+    action: "device_voice_transcript",
+    target: auth.device.id,
+    outcome: "received",
+    detail: { transcript: validated.value, length: validated.value.length },
+  })
+  return { ok: true }
+}
+
+/* ------------------------------------------------------ owner-approved actions */
+
+export async function createDeviceAction(
+  ownerEmail: string,
+  deviceId: string,
+  input: unknown,
+): Promise<{ ok: true; action: DeviceActionRecord } | { ok: false; error: string; status?: number }> {
+  const validated = validateDeviceActionInput(input)
+  if (!validated.ok) return { ok: false, error: validated.error, status: 400 }
+  const sql = await db()
+  const devices = await sql.query(
+    `SELECT id, status, permission_profile FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
+    [deviceId, ownerEmail],
+  ) as DeviceRow[]
+  if (devices.length === 0) return { ok: false, error: "Device not found.", status: 404 }
+  const device = devices[0]
+  if (String(device.status) !== "authorized") {
+    return { ok: false, error: "Only an owner-authorized device can receive approved actions.", status: 409 }
+  }
+  if (String(device.permission_profile) !== "standard") {
+    return { ok: false, error: "The standard permission profile is required for remote actions.", status: 403 }
+  }
+  await sql.query(
+    `UPDATE fx1_device_actions SET status = 'expired'
+     WHERE device_id = $1 AND status = 'pending' AND expires_at <= now()`,
+    [deviceId],
+  )
+  const expiresAt = new Date(Date.now() + DEVICE_ACTION_TTL_SECONDS * 1000).toISOString()
+  const rows = await sql.query(
+    `INSERT INTO fx1_device_actions (id, device_id, owner_email, action_type, message, status, expires_at, created_by)
+     VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
+     RETURNING *`,
+    [randomUUID(), deviceId, ownerEmail, validated.value.type, validated.value.message, expiresAt, ownerEmail],
+  ) as DeviceRow[]
+  return { ok: true, action: mapAction(rows[0]) }
+}
+
+export async function listDeviceActions(ownerEmail: string, deviceId: string, limit = 10): Promise<DeviceActionRecord[]> {
+  const sql = await db()
+  const bounded = Math.min(Math.max(1, Math.trunc(limit)), 50)
+  const rows = await sql.query(
+    `SELECT a.* FROM fx1_device_actions a
+     JOIN fx1_devices d ON d.id = a.device_id
+     WHERE a.device_id = $1 AND d.owner_email = $2
+     ORDER BY a.created_at DESC LIMIT $3`,
+    [deviceId, ownerEmail, bounded],
+  ) as DeviceRow[]
+  return rows.map((row) => mapAction(row))
+}
+
+export async function respondToDeviceAction(
+  deviceKey: unknown,
+  token: unknown,
+  input: unknown,
+): Promise<{ ok: true; action: DeviceActionRecord } | { ok: false; error: string; status?: number }> {
+  const raw = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null
+  const validated = validateDeviceActionResponse(raw, raw?.result)
+  if (!validated.ok) return { ok: false, error: validated.error, status: 400 }
+  const auth = await authenticateDeviceRecord(deviceKey, token)
+  if (!auth.ok) return { ok: false, error: "Device credential is invalid or session expired.", status: 401 }
+  if (auth.device.status !== "authorized" || auth.device.permissionProfile !== "standard") {
+    return { ok: false, error: "Device is not authorized for remote actions.", status: 403 }
+  }
+  const sql = await db()
+  const rows = await sql.query(
+    `SELECT * FROM fx1_device_actions WHERE id = $1 AND device_id = $2`,
+    [validated.value.actionId, auth.device.id],
+  ) as DeviceRow[]
+  if (rows.length === 0) return { ok: false, error: "Action not found.", status: 404 }
+  const action = mapAction(rows[0])
+  if (action.status === "expired") return { ok: false, error: "Action expired before it was confirmed on the device.", status: 409 }
+  if (action.status !== "pending") return { ok: false, error: "Action has already been answered.", status: 409 }
+  if (!isDeviceActionType(action.actionType)) return { ok: false, error: "Unsupported device action.", status: 400 }
+
+  if (validated.value.decision === "decline") {
+    const updated = await sql.query(
+      `UPDATE fx1_device_actions SET status = 'declined', responded_at = now()
+       WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [action.id],
+    ) as DeviceRow[]
+    if (updated.length === 0) return { ok: false, error: "Action has already been answered.", status: 409 }
+    return { ok: true, action: mapAction(updated[0]) }
+  }
+
+  if (action.actionType !== "notify" && validated.value.result === null) {
+    return { ok: false, error: "An accepted action must include its result.", status: 400 }
+  }
+  const storedResult = action.actionType === "notify" ? {} : validated.value.result
+  const updated = await sql.query(
+    `UPDATE fx1_device_actions SET status = 'executed', responded_at = now(), result = $2::jsonb
+     WHERE id = $1 AND status = 'pending' RETURNING *`,
+    [action.id, JSON.stringify(storedResult)],
+  ) as DeviceRow[]
+  if (updated.length === 0) return { ok: false, error: "Action has already been answered.", status: 409 }
+  return { ok: true, action: mapAction(updated[0]) }
+}
+
+export type DeviceDiagnostics = {
+  device: DeviceRecord
+  connection: "online" | "offline"
+  session: { active: boolean; issuedAt: string | null; expiresAt: string | null; remainingSeconds: number }
+  actions: DeviceActionRecord[]
+  audit: AuditEvent[]
+}
+
+export async function getDeviceDiagnostics(ownerEmail: string, deviceId: string): Promise<DeviceDiagnostics | null> {
+  const sql = await db()
+  const rows = await sql.query(
+    `SELECT * FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
+    [deviceId, ownerEmail],
+  ) as DeviceRow[]
+  if (rows.length === 0) return null
+  const device = mapDevice(rows[0])
+  const auditRows = await sql.query(
+    `SELECT id, created_at, actor, category, action, target, outcome, detail
+     FROM fx1_audit_events WHERE target = $1 AND category = 'device'
+     ORDER BY id DESC LIMIT 25`,
+    [deviceId],
+  ) as DeviceRow[]
+  const actions = await listDeviceActions(ownerEmail, deviceId, 10)
+  const expiresMs = device.credentialExpiresAt ? Date.parse(device.credentialExpiresAt) : NaN
+  const remainingSeconds = Number.isFinite(expiresMs) ? Math.max(0, Math.round((expiresMs - Date.now()) / 1000)) : 0
+  return {
+    device,
+    connection: device.status === "revoked" || !device.lastSeenAt
+      ? "offline"
+      : Date.now() - Date.parse(device.lastSeenAt) <= 5 * 60 * 1000 ? "online" : "offline",
+    session: {
+      active: device.hasCredential && remainingSeconds > 0,
+      issuedAt: device.credentialIssuedAt,
+      expiresAt: device.credentialExpiresAt,
+      remainingSeconds,
+    },
+    actions,
+    audit: auditRows.map((row) => ({
+      id: Number(row.id),
+      createdAt: iso(row.created_at),
+      actor: String(row.actor),
+      category: String(row.category),
+      action: String(row.action),
+      target: row.target === null || row.target === undefined ? null : String(row.target),
+      outcome: String(row.outcome),
+      detail: asRecord(row.detail),
+    })),
+  }
 }
 
 /* ---------------------------------------------------------- conversations */

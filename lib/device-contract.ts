@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomInt, timingSafeEqual } from "node:crypto"
+import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual } from "node:crypto"
 
 export const DEVICE_PLATFORMS = [
   { id: "windows", label: "Windows", variants: ["Windows 11", "Windows 10", "Windows desktop", "Windows laptop"] },
@@ -106,4 +106,141 @@ export function deriveConnectionState(
   if (device.status === "revoked" || !device.lastSeenAt) return "offline"
   const seen = Date.parse(device.lastSeenAt)
   return Number.isFinite(seen) && now - seen <= 5 * 60 * 1000 ? "online" : "offline"
+}
+
+/* ------------------------------------------------- enrolled device sessions */
+
+/** Sliding device-session lifetime renewed by authenticated heartbeats. */
+export const DEVICE_SESSION_TTL_SECONDS = 24 * 60 * 60
+/** Absolute cap: a device must be re-enrolled by the owner after this. */
+export const DEVICE_SESSION_MAX_SECONDS = 30 * 24 * 60 * 60
+export const DEVICE_ACTION_TTL_SECONDS = 5 * 60
+export const DEVICE_ACTIONS = {
+  ping: "Round-trip connectivity check",
+  notify: "Show a notification with an owner-written message",
+  permission_report: "Report microphone, camera and notification permission states",
+} as const
+export type DeviceActionType = keyof typeof DEVICE_ACTIONS
+export const DEVICE_ACTION_STATUSES = ["pending", "executed", "declined", "expired", "cancelled"] as const
+export type DeviceActionStatus = (typeof DEVICE_ACTION_STATUSES)[number]
+export const DEVICE_CAPABILITY_KEYS = ["voiceInput", "cameraInput", "notifications", "pushRegistration"] as const
+export type DeviceCapabilityKey = (typeof DEVICE_CAPABILITY_KEYS)[number]
+export type DeviceCapabilities = Partial<Record<DeviceCapabilityKey, boolean>>
+export const DEVICE_NETWORKS = ["wifi", "cellular", "ethernet", "offline", "unknown"] as const
+export type DeviceNetwork = (typeof DEVICE_NETWORKS)[number]
+
+export function generateDeviceToken(): string {
+  return `whd_${randomBytes(32).toString("base64url")}`
+}
+
+export function hashDeviceToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex")
+}
+
+export function deviceTokenMatches(token: unknown, expectedHash: unknown): boolean {
+  if (typeof token !== "string" || token.length < 24 || token.length > 160) return false
+  if (typeof expectedHash !== "string" || !/^[0-9a-f]{64}$/i.test(expectedHash)) return false
+  const expected = Buffer.from(expectedHash, "hex")
+  const supplied = Buffer.from(hashDeviceToken(token), "hex")
+  return expected.length === supplied.length && timingSafeEqual(expected, supplied)
+}
+
+/** Rolling expiry: now + 24h, never beyond issuedAt + 30 days. */
+export function deviceSessionExpiry(issuedAtMs: number, nowMs = Date.now()): string {
+  const absoluteCap = issuedAtMs + DEVICE_SESSION_MAX_SECONDS * 1000
+  return new Date(Math.min(nowMs + DEVICE_SESSION_TTL_SECONDS * 1000, absoluteCap)).toISOString()
+}
+
+export function isDeviceActionType(value: unknown): value is DeviceActionType {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(DEVICE_ACTIONS, value)
+}
+
+export function validateCapabilities(value: unknown): ValidationResult<DeviceCapabilities> {
+  if (value === undefined || value === null) return { ok: true, value: {} }
+  if (typeof value !== "object" || Array.isArray(value)) return { ok: false, error: "Capabilities must be an object." }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length > DEVICE_CAPABILITY_KEYS.length) return { ok: false, error: "Unsupported capability report." }
+  const result: DeviceCapabilities = {}
+  for (const key of keys) {
+    if (!(DEVICE_CAPABILITY_KEYS as readonly string[]).includes(key)) return { ok: false, error: "Unsupported capability report." }
+    const flag = record[key]
+    if (typeof flag !== "boolean") return { ok: false, error: "Capabilities must be booleans." }
+    result[key as DeviceCapabilityKey] = flag
+  }
+  return { ok: true, value: result }
+}
+
+export type HeartbeatInput = {
+  appVersion: string
+  osVersion: string
+  network: DeviceNetwork
+  capabilities: DeviceCapabilities
+  pushToken: string | null
+}
+
+export function validateHeartbeatInput(input: unknown): ValidationResult<HeartbeatInput> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Heartbeat payload is required." }
+  const record = input as Record<string, unknown>
+  const appVersion = typeof record.appVersion === "string" ? record.appVersion.trim() : ""
+  if (appVersion.length < 1 || appVersion.length > 40 || !/^[a-zA-Z0-9._+-]+$/.test(appVersion)) {
+    return { ok: false, error: "App version is invalid." }
+  }
+  const osVersion = typeof record.osVersion === "string" ? record.osVersion.trim() : ""
+  if (osVersion.length > 60) return { ok: false, error: "Operating-system version is too long." }
+  const network = record.network === undefined ? "unknown" : record.network
+  if (typeof network !== "string" || !(DEVICE_NETWORKS as readonly string[]).includes(network)) {
+    return { ok: false, error: "Network type is invalid." }
+  }
+  const capabilities = validateCapabilities(record.capabilities)
+  if (!capabilities.ok) return failures(capabilities.error)
+  let pushToken: string | null = null
+  if (record.pushToken !== undefined && record.pushToken !== null && record.pushToken !== "") {
+    if (typeof record.pushToken !== "string" || record.pushToken.length < 16 || record.pushToken.length > 2_048 || !/^[A-Za-z0-9._:-]+$/.test(record.pushToken)) {
+      return { ok: false, error: "Push registration token is invalid." }
+    }
+    pushToken = record.pushToken
+  }
+  return { ok: true, value: { appVersion, osVersion, network: network as DeviceNetwork, capabilities: capabilities.value, pushToken } }
+}
+
+export type DeviceActionInput = { type: DeviceActionType; message: string | null }
+
+export function validateDeviceActionInput(input: unknown): ValidationResult<DeviceActionInput> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Action request is required." }
+  const record = input as Record<string, unknown>
+  if (record.confirmed !== true) return { ok: false, error: "Owner confirmation is required before an action can be queued." }
+  if (!isDeviceActionType(record.type)) return { ok: false, error: "Unsupported device action." }
+  if (record.type === "notify") {
+    const message = typeof record.message === "string" ? record.message.trim() : ""
+    if (message.length < 1 || message.length > 200 || /[\u0000-\u001f\u007f]/.test(message)) {
+      return { ok: false, error: "Notification message must be 1–200 printable characters." }
+    }
+    return { ok: true, value: { type: "notify", message } }
+  }
+  return { ok: true, value: { type: record.type, message: null } }
+}
+
+export function validateDeviceActionResponse(input: unknown, result: unknown): ValidationResult<{ actionId: string; decision: "accept" | "decline"; result: Record<string, unknown> | null }> {
+  const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null
+  if (!record || !isDeviceKey(record.actionId)) return { ok: false, error: "Action response is invalid." }
+  if (record.decision !== "accept" && record.decision !== "decline") return { ok: false, error: "Decision must be accept or decline." }
+  if (record.decision === "decline") return { ok: true, value: { actionId: record.actionId, decision: "decline", result: null } }
+  if (result === undefined || result === null) return { ok: true, value: { actionId: record.actionId, decision: "accept", result: null } }
+  if (typeof result !== "object" || Array.isArray(result)) return { ok: false, error: "Action result must be an object." }
+  const serialized = JSON.stringify(result)
+  if (serialized.length > 2_048) return { ok: false, error: "Action result is too large." }
+  return { ok: true, value: { actionId: record.actionId, decision: "accept", result: result as Record<string, unknown> } }
+}
+
+export function validateVoiceTranscript(input: unknown): ValidationResult<string> {
+  const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null
+  const transcript = record && typeof record.transcript === "string" ? record.transcript.trim() : ""
+  if (transcript.length < 1 || transcript.length > 2_000) return { ok: false, error: "Transcript must be 1–2000 characters." }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(transcript)) return { ok: false, error: "Transcript contains unsupported control characters." }
+  return { ok: true, value: transcript }
+}
+
+function failures<T>(error: string): ValidationResult<T> {
+  return { ok: false, error }
 }

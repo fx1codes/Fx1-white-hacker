@@ -8,6 +8,12 @@ import { GET as listConversations } from "../app/api/conversations/route.ts"
 import { GET as diagnostics } from "../app/api/shadowcore/diagnostics/route.ts"
 import { GET as listProviders } from "../app/api/providers/route.ts"
 import { GET as listAudit } from "../app/api/audit/route.ts"
+import { POST as heartbeat } from "../app/api/devices/heartbeat/route.ts"
+import { POST as deviceLogout } from "../app/api/devices/session/logout/route.ts"
+import { POST as deviceActionResponse } from "../app/api/devices/actions/route.ts"
+import { POST as deviceVoice } from "../app/api/devices/voice/route.ts"
+import { GET as deviceDiagnostics } from "../app/api/devices/[id]/diagnostics/route.ts"
+import { GET as ownerDeviceActions, POST as createOwnerAction } from "../app/api/devices/[id]/actions/route.ts"
 
 const ORIGIN = "https://white-hacker.example.test"
 
@@ -48,4 +54,63 @@ test("device enrollment endpoint requires JSON and rejects malformed payloads wi
 
   const malformed = await enrollDevice(request("/api/devices/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceKey: "not-a-uuid", pairingCode: "ABCD-2345" }) }))
   assert.equal(malformed.status, 400)
+})
+
+test("device-authenticated companion routes require JSON and a device credential before touching the registry", async () => {
+  const jsonOnly = await heartbeat(request("/api/devices/heartbeat", { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" }))
+  assert.equal(jsonOnly.status, 415)
+
+  const malformed = await heartbeat(request("/api/devices/heartbeat", { method: "POST", headers: { "content-type": "application/json" }, body: "[" }))
+  assert.equal(malformed.status, 400)
+
+  const noCredential = await heartbeat(request("/api/devices/heartbeat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ appVersion: "1.0.0" }),
+  }))
+  assert.equal(noCredential.status, 401)
+
+  const wrongActionType = await deviceActionResponse(request("/api/devices/actions", { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" }))
+  assert.equal(wrongActionType.status, 415)
+  const noActionCredential = await deviceActionResponse(request("/api/devices/actions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ actionId: "00000000-0000-4000-8000-000000000000", decision: "accept" }),
+  }))
+  assert.equal(noActionCredential.status, 401)
+
+  const voiceNoCredential = await deviceVoice(request("/api/devices/voice", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ transcript: "hello" }),
+  }))
+  assert.equal(voiceNoCredential.status, 401)
+
+  const logoutNoCredential = await deviceLogout(request("/api/devices/session/logout", { method: "POST" }))
+  assert.equal(logoutNoCredential.status, 401)
+})
+
+test("owner device diagnostics and approved-action routes reject anonymous and cross-origin requests", async () => {
+  const deviceId = "11111111-1111-4111-8111-111111111111"
+  const context = { params: Promise.resolve({ id: deviceId }) }
+
+  const anonymousDiagnostics = await deviceDiagnostics(request(`/api/devices/${deviceId}/diagnostics`), context)
+  assert.equal(anonymousDiagnostics.status, 401)
+  const anonymousActions = await ownerDeviceActions(request(`/api/devices/${deviceId}/actions`), context)
+  assert.equal(anonymousActions.status, 401)
+  const anonymousCreate = await createOwnerAction(request(`/api/devices/${deviceId}/actions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ type: "ping", confirmed: true }),
+  }), context)
+  assert.equal(anonymousCreate.status, 401)
+
+  const crossOrigin = await deviceDiagnostics(request(`/api/devices/${deviceId}/diagnostics`, { headers: { origin: "https://attacker.example" } }), context)
+  assert.equal(crossOrigin.status, 403)
+  const crossOriginCreate = await createOwnerAction(request(`/api/devices/${deviceId}/actions`, {
+    method: "POST",
+    headers: { origin: "https://attacker.example", "content-type": "application/json" },
+    body: JSON.stringify({ type: "ping", confirmed: true }),
+  }), context)
+  assert.equal(crossOriginCreate.status, 403)
 })

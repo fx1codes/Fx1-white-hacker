@@ -42,10 +42,11 @@ Key behaviour:
 - Privileged SHADOWCORE calls verify service identity and owner scope with HEART, then carry a short-lived nonce-bound `FX1-OWNER-SESSION-V1` owner-session assertion; revocations are queued durably and propagated with retries. See `docs/OWNER_SESSION_HEART_CONTRACT.md`.
 - Every API route verifies the owner session server-side; mutations also require same-origin requests.
 - SHADOWCORE credentials (`SHADOWCORE_ORIGIN`, `SHADOWCORE_SERVICE_KEY_ID`, `SHADOWCORE_SERVICE_PRIVATE_KEY`) are server-only. When they are absent the workstation reports "Not configured" and the AI workspace labels fallback-provider answers instead of pretending SHADOWCORE replied.
-- Device registration issues a 10-minute, 5-attempt pairing code stored only as a hash. Enrollment uses `POST /api/devices/enroll`; authorisation is a separate owner action recorded as local owner approval because SHADOWCORE exposes no per-device HEART authorisation to signed services.
-- No companion agents, MFA, recovery flow, SENTINEL alert feed or central evidence store exist yet; the UI says so wherever the gap is visible. Owner-session assertions are issued by WHITE HACKER, but SHADOWCORE-side HEART enforcement and the revocation endpoint require a separate SHADOWCORE change documented in `docs/OWNER_SESSION_HEART_CONTRACT.md`.
+- Device registration issues a 10-minute, 5-attempt pairing code stored only as a hash and a QR enrollment link. Enrollment uses `POST /api/devices/enroll`, which issues a per-device session credential (stored only as a SHA-256 hash); authorisation is a separate owner action recorded as local owner approval because SHADOWCORE exposes no per-device HEART authorisation to signed services.
+- The Android companion at `/companion` enrolls with the pairing QR/code, sends authenticated heartbeats, and accepts only owner-approved actions (`ping`, `notify`, `permission_report`) after visible on-device confirmation. Voice input stays on the phone unless a transcript is explicitly sent; camera frames are never uploaded. See `docs/DEVICE_ENROLLMENT.md` for the security model and verification status.
+- Windows, Linux, iOS and smart-TV agents, MFA, recovery flow, SENTINEL alert feed and a central evidence store do not exist yet; the UI says so wherever the gap is visible. Owner-session assertions are issued by WHITE HACKER, but SHADOWCORE-side HEART enforcement and the revocation endpoint require a separate SHADOWCORE change documented in `docs/OWNER_SESSION_HEART_CONTRACT.md`.
 
-Development: `pnpm dev` (Next.js 16), `pnpm test` (Node test runner, 147 tests; the sibling-repo loopback integration test skips when `../shadow-core` is not checked out), `pnpm lint`, `pnpm build`.
+Development: `pnpm dev` (Next.js 16), `pnpm test` (Node test runner, 182 tests; the sibling-repo loopback integration test skips when `../shadow-core` is not checked out), `pnpm lint`, `pnpm build`.
 
 ---
 

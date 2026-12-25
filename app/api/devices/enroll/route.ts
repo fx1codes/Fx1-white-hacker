@@ -38,7 +38,14 @@ export async function POST(request: NextRequest) {
       outcome: "paired",
       detail: { pairedAt: result.pairedAt },
     }).catch(() => undefined)
-    return json({ enrolled: true, deviceId: result.deviceId, status: result.status, pairedAt: result.pairedAt })
+    return json({
+      enrolled: true,
+      deviceId: result.deviceId,
+      status: result.status,
+      pairedAt: result.pairedAt,
+      deviceToken: result.deviceToken,
+      tokenExpiresAt: result.tokenExpiresAt,
+    })
   } catch {
     return json({ error: "Device registry is temporarily unavailable." }, 503)
   }
