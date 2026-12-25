@@ -13,6 +13,7 @@ import {
   renewAdminSessionFromRememberedDevice,
   rollAdminSession,
 } from "../../../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../../../lib/request-origin.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 
@@ -27,12 +28,7 @@ function cookieOptions(maxAge: number) {
 }
 
 export async function POST(request: NextRequest) {
-  const origin = request.headers.get("origin")
-  const sameOrigin = (() => {
-    if (!origin) return false
-    try { return new URL(origin).origin === new URL(request.url).origin } catch { return false }
-  })()
-  if (!sameOrigin) {
+  if (!isTrustedRequestOrigin(request)) {
     return NextResponse.json({ authenticated: false, error: "Request origin rejected." }, { status: 403, headers: noStore })
   }
   if (!(await isAdminAuthConfigured())) {

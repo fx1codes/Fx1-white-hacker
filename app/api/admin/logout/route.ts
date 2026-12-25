@@ -9,6 +9,7 @@ import {
   revokeAdminSession,
   revokeRememberedDeviceByToken,
 } from "../../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 function auditLogout() {
   console.info(JSON.stringify({
@@ -20,12 +21,7 @@ function auditLogout() {
 }
 
 export async function POST(request: NextRequest) {
-  const origin = request.headers.get("origin")
-  try {
-    if (!origin || new URL(origin).origin !== new URL(request.url).origin) {
-      return NextResponse.json({ error: "Request origin rejected." }, { status: 403 })
-    }
-  } catch {
+  if (!isTrustedRequestOrigin(request)) {
     return NextResponse.json({ error: "Request origin rejected." }, { status: 403 })
   }
   try {

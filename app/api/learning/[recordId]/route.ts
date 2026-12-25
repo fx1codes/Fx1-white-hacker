@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
 import { authorizeOwnerHeartAccess } from "../../../../lib/owner-heart-gate.ts"
 import { callShadowcoreLearning } from "../../../../lib/shadowcore-client.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 
@@ -9,14 +10,7 @@ export async function POST(
   request: NextRequest,
   context: RouteContext<"/api/learning/[recordId]">,
 ) {
-  const origin = request.headers.get("origin")
-  let sameOrigin = false
-  try {
-    sameOrigin = Boolean(origin && new URL(origin).origin === request.nextUrl.origin)
-  } catch {
-    sameOrigin = false
-  }
-  if (!sameOrigin) {
+  if (!isTrustedRequestOrigin(request)) {
     return NextResponse.json({ error: "Request origin rejected." }, { status: 403, headers: noStore })
   }
   if (!(await isAdminRequestAuthenticated(request))) {

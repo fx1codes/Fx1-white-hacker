@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto"
-import { createRequire } from "node:module"
 import { mkdirSync, chmodSync } from "node:fs"
 import path from "node:path"
 import { ensureWorkstationSchema, getDatabase, getDatabaseUrl, type SqlClient } from "./db.ts"
@@ -27,7 +26,20 @@ type SqliteDatabase = {
   close(): void
 }
 
-const require = createRequire(import.meta.url)
+type SqliteBuiltin = {
+  DatabaseSync: new (filename: string) => SqliteDatabase
+}
+
+// process.getBuiltinModule avoids bundlers rewriting `require("node:sqlite")` into an unusable stub.
+function loadSqliteBuiltin(): SqliteBuiltin {
+  const getBuiltinModule = (process as unknown as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule
+  const builtin = typeof getBuiltinModule === "function" ? getBuiltinModule("node:sqlite") : undefined
+  if (!builtin || typeof (builtin as Partial<SqliteBuiltin>).DatabaseSync !== "function") {
+    throw new Error("node:sqlite is not available in this Node.js runtime.")
+  }
+  return builtin as SqliteBuiltin
+}
+
 let sqliteDatabase: SqliteDatabase | undefined
 
 export type AdminSessionRecord = {
@@ -83,9 +95,7 @@ function sqlite(): SqliteDatabase {
   if (sqliteDatabase) return sqliteDatabase
   const filename = sqlitePath()
   mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
-  const { DatabaseSync } = require("node:sqlite") as {
-    DatabaseSync: new (filename: string) => SqliteDatabase
-  }
+  const { DatabaseSync } = loadSqliteBuiltin()
   const opened = new DatabaseSync(filename)
   opened.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
   opened.exec(`

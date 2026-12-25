@@ -4,18 +4,9 @@ import { isAdminRequestAuthenticated } from "../../../lib/admin-session.ts"
 import { getFx1AccountId } from "../../../lib/fx1-account.ts"
 import { authorizeOwnerHeartAccess } from "../../../lib/owner-heart-gate.ts"
 import { callShadowcoreLearning, ownerScopeForEndpoint } from "../../../lib/shadowcore-client.ts"
+import { isTrustedRequestOrigin } from "../../../lib/request-origin.ts"
 
 const noStore = { "Cache-Control": "no-store" }
-
-function sameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin")
-  if (!origin) return request.headers.get("sec-fetch-site") === "same-origin"
-  try {
-    return new URL(origin).origin === request.nextUrl.origin
-  } catch {
-    return false
-  }
-}
 
 function deviceCredential() {
   const deviceId = process.env.FX1_DEVICE_ID?.trim()
@@ -44,7 +35,7 @@ function learningPayload(body: Record<string, unknown>) {
 }
 
 export async function GET(request: NextRequest) {
-  if (!sameOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
+  if (!isTrustedRequestOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   if (!process.env.FX1_DEVICE_ID?.trim() || !process.env.FX1_DEVICE_TOKEN?.trim()) {
@@ -65,7 +56,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!sameOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
+  if (!isTrustedRequestOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   let body: Record<string, unknown>

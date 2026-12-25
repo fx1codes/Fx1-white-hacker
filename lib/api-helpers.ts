@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { NextRequest, NextResponse } from "next/server.js"
 import { getAdminSessionDetails, getAdminSessionToken } from "./admin-session.ts"
+import { isTrustedRequestOrigin } from "./request-origin.ts"
 
 export const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const
 
@@ -9,13 +10,7 @@ export function json(body: unknown, status = 200) {
 }
 
 export function isSameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin")
-  if (!origin) return request.headers.get("sec-fetch-site") === "same-origin"
-  try {
-    return new URL(origin).origin === request.nextUrl.origin
-  } catch {
-    return false
-  }
+  return isTrustedRequestOrigin(request)
 }
 
 export type OwnerContext = { email: string; reference: string }
