@@ -365,7 +365,7 @@ test("automatic AI chat verifies owner authorization with HEART then sends an Ed
 
   const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
     method: "POST",
-    headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
+    headers: { origin: "https://white-hacker.example.test", cookie: await validAdminCookie(), "content-type": "application/json" },
     body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "summarize this" }] }),
   }))
   const payload = await response.json() as Record<string, unknown>
@@ -390,7 +390,7 @@ test("automatic AI chat does not fall back to a provider on SHADOWCORE permissio
 
   const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
     method: "POST",
-    headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
+    headers: { origin: "https://white-hacker.example.test", cookie: await validAdminCookie(), "content-type": "application/json" },
     body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "authorized request" }] }),
   }))
   const payload = await response.json() as Record<string, unknown>
@@ -417,7 +417,7 @@ test("automatic AI chat falls back only for explicit unavailable Brain outcomes"
       return Response.json({ choices: [{ message: { content: "provider fallback" } }] })
     }
     const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
-      method: "POST", headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
+      method: "POST", headers: { origin: "https://white-hacker.example.test", cookie: await validAdminCookie(), "content-type": "application/json" },
       body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "Perform an authorized security review" }] }),
     }))
     const result = await response.json() as Record<string, unknown>
@@ -448,7 +448,7 @@ test("automatic AI chat rejects missing and mismatched Brain request IDs without
       })
     }
     const response = await postAiChat(new NextRequest("https://white-hacker.example.test/api/ai/chat", {
-      method: "POST", headers: { cookie: await validAdminCookie(), "content-type": "application/json" },
+      method: "POST", headers: { origin: "https://white-hacker.example.test", cookie: await validAdminCookie(), "content-type": "application/json" },
       body: JSON.stringify({ provider: "auto", messages: [{ role: "user", content: "query" }] }),
     }))
     assert.equal(response.status, 502)

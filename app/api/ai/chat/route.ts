@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server.js";
 
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts";
 import { routeRequest } from "../../../../lib/ai/router.ts";
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts";
 import { callShadowcoreLearning, isShadowcoreFallbackAllowed, type ShadowcoreEndpointResult } from "../../../../lib/shadowcore-client.ts";
@@ -24,6 +25,9 @@ function heartFailureAsBrainResult(gate: OwnerHeartGateFailure): ShadowcoreEndpo
 }
 
 export async function GET(request: NextRequest) {
+  if (!isTrustedRequestOrigin(request)) {
+    return NextResponse.json({ error: "Request origin rejected." }, { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
@@ -34,6 +38,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  if (!isTrustedRequestOrigin(request)) {
+    return NextResponse.json({ error: "Request origin rejected." }, { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
