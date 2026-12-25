@@ -112,7 +112,7 @@ Start the local frontend with `pnpm dev`, then open `http://localhost:3000/admin
 
 ### Origin validation for browser mutations
 
-Administrator login, session renewal, logout, session administration, learning review and the other same-origin API routes validate the browser `Origin` header against a trusted allowlist instead of the request URL reconstructed by the hosting proxy. The trusted production origins are:
+Administrator login, session renewal, logout, session administration, learning review, AI chat, email intelligence and the other same-origin API routes validate the browser `Origin` header against a trusted allowlist instead of the request URL reconstructed by the hosting proxy. The trusted production origins are:
 
 - `FX1_APP_ORIGIN` — the canonical public HTTPS origin (recommended, for example `https://fx1-white-hacker.vercel.app`). On Vercel, `VERCEL_PROJECT_PRODUCTION_URL` is used automatically when this is unset.
 - `FX1_APPROVED_ORIGINS` — optional comma-separated extra HTTPS origins explicitly approved for browser mutations.

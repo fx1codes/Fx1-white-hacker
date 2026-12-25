@@ -1,5 +1,6 @@
 import { EmailValidationError, investigateEmailAddress } from "../../../lib/email-intelligence.ts"
 import { isAdminRequestAuthenticated } from "../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../lib/request-origin.ts"
 
 const responseHeaders = { "Cache-Control": "no-store" }
 
@@ -35,5 +36,8 @@ export async function handleEmailIntelligenceRequest(request: Request, investiga
 }
 
 export async function POST(request: Request) {
+  if (!isTrustedRequestOrigin(request)) {
+    return Response.json({ error: "Request origin rejected." }, { status: 403, headers: responseHeaders })
+  }
   return handleEmailIntelligenceRequest(request)
 }
