@@ -1,4 +1,7 @@
-import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual } from "node:crypto"
+import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify as cryptoVerify } from "node:crypto"
+import { validateInspectionReport, type DeviceInspectionReport } from "./device-inspection.ts"
+
+export { validateInspectionReport, type DeviceInspectionReport } from "./device-inspection.ts"
 
 export const DEVICE_PLATFORMS = [
   { id: "windows", label: "Windows", variants: ["Windows 11", "Windows 10", "Windows desktop", "Windows laptop"] },
@@ -92,11 +95,21 @@ export function validateDevicePublicKey(value: unknown): ValidationResult<string
   if (typeof value !== "string" || value.length > 2_000) return { ok: false, error: "Device public key is invalid." }
   try {
     const key = createPublicKey(value.replace(/\\n/g, "\n"))
-    if (key.asymmetricKeyType !== "ed25519") return { ok: false, error: "Device public key must be an Ed25519 public key." }
-    return { ok: true, value: key.export({ type: "spki", format: "pem" }).toString() }
+    const algorithm = key.asymmetricKeyType
+    if (algorithm === "ed25519") return { ok: true, value: key.export({ type: "spki", format: "pem" }).toString() }
+    if (algorithm === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1") {
+      return { ok: true, value: key.export({ type: "spki", format: "pem" }).toString() }
+    }
+    return { ok: false, error: "Device public key must be an Ed25519 or P-256 public key." }
   } catch {
     return { ok: false, error: "Device public key could not be parsed." }
   }
+}
+
+export function familyForDevice(platform: string, platformDetail?: string | null): "android" | "ios" | "other" {
+  if (platform === "android") return "android"
+  if (platform === "apple" && (platformDetail === "iPhone" || platformDetail === "iPad")) return "ios"
+  return "other"
 }
 
 export function deriveConnectionState(
@@ -123,7 +136,7 @@ export const DEVICE_ACTIONS = {
 export type DeviceActionType = keyof typeof DEVICE_ACTIONS
 export const DEVICE_ACTION_STATUSES = ["pending", "executed", "declined", "expired", "cancelled"] as const
 export type DeviceActionStatus = (typeof DEVICE_ACTION_STATUSES)[number]
-export const DEVICE_CAPABILITY_KEYS = ["voiceInput", "cameraInput", "notifications", "pushRegistration"] as const
+export const DEVICE_CAPABILITY_KEYS = ["voiceInput", "cameraInput", "notifications", "pushRegistration", "hardwareBackedKeys", "installedApp"] as const
 export type DeviceCapabilityKey = (typeof DEVICE_CAPABILITY_KEYS)[number]
 export type DeviceCapabilities = Partial<Record<DeviceCapabilityKey, boolean>>
 export const DEVICE_NETWORKS = ["wifi", "cellular", "ethernet", "offline", "unknown"] as const
@@ -177,6 +190,7 @@ export type HeartbeatInput = {
   network: DeviceNetwork
   capabilities: DeviceCapabilities
   pushToken: string | null
+  inspection: DeviceInspectionReport | null
 }
 
 export function validateHeartbeatInput(input: unknown): ValidationResult<HeartbeatInput> {
@@ -201,7 +215,12 @@ export function validateHeartbeatInput(input: unknown): ValidationResult<Heartbe
     }
     pushToken = record.pushToken
   }
-  return { ok: true, value: { appVersion, osVersion, network: network as DeviceNetwork, capabilities: capabilities.value, pushToken } }
+  const inspection = validateInspectionReport(record.inspection)
+  if (!inspection.ok) return { ok: false, error: inspection.error }
+  return {
+    ok: true,
+    value: { appVersion, osVersion, network: network as DeviceNetwork, capabilities: capabilities.value, pushToken, inspection: inspection.value },
+  }
 }
 
 export type DeviceActionInput = { type: DeviceActionType; message: string | null }
@@ -239,6 +258,97 @@ export function validateVoiceTranscript(input: unknown): ValidationResult<string
   if (transcript.length < 1 || transcript.length > 2_000) return { ok: false, error: "Transcript must be 1–2000 characters." }
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(transcript)) return { ok: false, error: "Transcript contains unsupported control characters." }
   return { ok: true, value: transcript }
+}
+
+/* ------------------------------------- hardware-backed keys and proof of key */
+
+export const DEVICE_KEY_STORAGE = ["platform_authenticator", "webcrypto_nonextractable", "unknown"] as const
+export type DeviceKeyStorage = (typeof DEVICE_KEY_STORAGE)[number]
+
+export function validateKeyStorage(value: unknown): ValidationResult<DeviceKeyStorage> {
+  if (value === undefined || value === null || value === "") return { ok: true, value: "unknown" }
+  if (typeof value !== "string" || !(DEVICE_KEY_STORAGE as readonly string[]).includes(value)) {
+    return { ok: false, error: "Unsupported device key storage type." }
+  }
+  return { ok: true, value: value as DeviceKeyStorage }
+}
+
+export function validatePlatformCredentialId(value: unknown): ValidationResult<string | null> {
+  if (value === undefined || value === null || value === "") return { ok: true, value: null }
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{16,1024}$/.test(value)) {
+    return { ok: false, error: "Platform credential id is invalid." }
+  }
+  return { ok: true, value }
+}
+
+export type EnrollmentMetadata = {
+  inspection: DeviceInspectionReport | null
+  keyStorage: DeviceKeyStorage
+  platformCredentialId: string | null
+}
+
+export function validateEnrollmentMetadata(input: unknown): ValidationResult<EnrollmentMetadata> {
+  const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {}
+  const inspection = validateInspectionReport(record.inspection)
+  if (!inspection.ok) return failures(inspection.error)
+  const keyStorage = validateKeyStorage(record.keyStorage)
+  if (!keyStorage.ok) return keyStorage
+  const credentialId = validatePlatformCredentialId(record.platformCredentialId)
+  if (!credentialId.ok) return credentialId
+  if (keyStorage.value === "platform_authenticator" && credentialId.value === null) {
+    return failures("A platform-authenticator enrollment must include its credential id.")
+  }
+  return { ok: true, value: { inspection: inspection.value, keyStorage: keyStorage.value, platformCredentialId: credentialId.value } }
+}
+
+/**
+ * Signed heartbeats: when a device registered a public key, each heartbeat must
+ * carry an ECDSA P-256 (or Ed25519) signature over this canonical message,
+ * proving possession of the device key stored on the phone, not just the
+ * bearer credential.
+ */
+export const DEVICE_HEARTBEAT_SIGNATURE_SKEW_MS = 5 * 60 * 1000
+export const DEVICE_HEARTBEAT_MESSAGE_PREFIX = "whd-heartbeat:v1"
+
+export function deviceHeartbeatMessage(deviceKey: string, timestamp: string, bodySha256: string): string {
+  return `${DEVICE_HEARTBEAT_MESSAGE_PREFIX}\n${deviceKey}\n${timestamp}\n${bodySha256}`
+}
+
+export function verifyDeviceSignature(publicKeyPem: string, message: string, signatureBase64Url: unknown): boolean {
+  if (typeof signatureBase64Url !== "string" || signatureBase64Url.length < 40 || signatureBase64Url.length > 400) return false
+  if (!/^[A-Za-z0-9_-]+$/.test(signatureBase64Url)) return false
+  try {
+    const key = createPublicKey(publicKeyPem)
+    const data = Buffer.from(message, "utf8")
+    const signature = Buffer.from(signatureBase64Url, "base64url")
+    if (key.asymmetricKeyType === "ed25519") return cryptoVerify(null, data, key, signature)
+    if (key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1") {
+      return cryptoVerify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, signature)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export type DeviceHeartbeatProof = {
+  signature: string | null
+  timestamp: string | null
+  bodySha256: string | null
+}
+
+export function validateDeviceHeartbeatProof(
+  publicKeyPem: string,
+  deviceKey: string,
+  proof: DeviceHeartbeatProof,
+  now = Date.now(),
+): boolean {
+  const timestamp = typeof proof.timestamp === "string" ? proof.timestamp.trim() : ""
+  const bodySha256 = typeof proof.bodySha256 === "string" ? proof.bodySha256 : ""
+  if (!/^\d{13}$/.test(timestamp)) return false
+  if (Math.abs(now - Number(timestamp)) > DEVICE_HEARTBEAT_SIGNATURE_SKEW_MS) return false
+  if (!/^[0-9a-f]{64}$/.test(bodySha256)) return false
+  return verifyDeviceSignature(publicKeyPem, deviceHeartbeatMessage(deviceKey, timestamp, bodySha256), proof.signature)
 }
 
 function failures<T>(error: string): ValidationResult<T> {

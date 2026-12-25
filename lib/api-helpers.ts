@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { NextRequest, NextResponse } from "next/server.js"
 import { getAdminSessionDetails, getAdminSessionToken } from "./admin-session.ts"
 
@@ -31,7 +32,9 @@ export async function requireOwner(request: NextRequest): Promise<OwnerResult> {
   }
 }
 
-export type JsonBodyResult = { ok: true; value: Record<string, unknown> } | { ok: false; response: NextResponse }
+export type JsonBodyResult =
+  | { ok: true; value: Record<string, unknown>; rawSha256: string }
+  | { ok: false; response: NextResponse }
 
 export async function readJsonObject(request: NextRequest, maxBytes = 8_192): Promise<JsonBodyResult> {
   let raw: string
@@ -46,7 +49,8 @@ export async function readJsonObject(request: NextRequest, maxBytes = 8_192): Pr
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error()
-    return { ok: true, value: parsed as Record<string, unknown> }
+    const rawSha256 = createHash("sha256").update(raw, "utf8").digest("hex")
+    return { ok: true, value: parsed as Record<string, unknown>, rawSha256 }
   } catch {
     return { ok: false, response: json({ error: "Request body must be a JSON object." }, 400) }
   }

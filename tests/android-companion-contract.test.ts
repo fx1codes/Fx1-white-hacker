@@ -46,6 +46,7 @@ test("device session expiry slides on heartbeat but is capped at 30 days", () =>
 
 test("capability reports accept only the supported boolean keys", () => {
   assert.deepEqual(validateCapabilities({ voiceInput: true, cameraInput: false }), { ok: true, value: { voiceInput: true, cameraInput: false } })
+  assert.deepEqual(validateCapabilities({ hardwareBackedKeys: true, installedApp: true }), { ok: true, value: { hardwareBackedKeys: true, installedApp: true } })
   assert.deepEqual(validateCapabilities(undefined), { ok: true, value: {} })
   assert.equal(validateCapabilities({ rootShell: true }).ok, false)
   assert.equal(validateCapabilities({ voiceInput: "yes" }).ok, false)

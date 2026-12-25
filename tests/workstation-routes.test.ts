@@ -54,6 +54,32 @@ test("device enrollment endpoint requires JSON and rejects malformed payloads wi
 
   const malformed = await enrollDevice(request("/api/devices/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceKey: "not-a-uuid", pairingCode: "ABCD-2345" }) }))
   assert.equal(malformed.status, 400)
+
+  const deviceKey = "22222222-2222-4222-8222-222222222222"
+  const invalidInspection = await enrollDevice(request("/api/devices/enroll", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      deviceKey,
+      pairingCode: "ABCD-2345",
+      inspection: { platform: "android", apis: { rootShell: true } },
+    }),
+  }))
+  assert.equal(invalidInspection.status, 400)
+
+  const invalidKeyStorage = await enrollDevice(request("/api/devices/enroll", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deviceKey, pairingCode: "ABCD-2345", keyStorage: "platform_authenticator" }),
+  }))
+  assert.equal(invalidKeyStorage.status, 400)
+
+  const invalidPublicKey = await enrollDevice(request("/api/devices/enroll", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deviceKey, pairingCode: "ABCD-2345", publicKey: "not-a-key" }),
+  }))
+  assert.equal(invalidPublicKey.status, 400)
 })
 
 test("device-authenticated companion routes require JSON and a device credential before touching the registry", async () => {

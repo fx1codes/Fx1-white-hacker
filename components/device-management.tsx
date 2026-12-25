@@ -6,6 +6,7 @@ import QRCode from "qrcode"
 import { KeyRound, Laptop, Plus, QrCode, RefreshCw, Send, ShieldAlert, ShieldCheck, ShieldX, Stethoscope } from "lucide-react"
 import { apiFetch, swrFetcher } from "@/lib/client-api"
 import { DEVICE_PLATFORMS, PERMISSION_PROFILES, deriveConnectionState, type DevicePlatform, type PermissionProfile } from "@/lib/device-contract"
+import type { DeviceInspectionReport } from "@/lib/device-inspection"
 import {
   EmptyState,
   ErrorNote,
@@ -48,6 +49,13 @@ type Device = {
   capabilities: Record<string, boolean>
   pushRegistered: boolean
   lastHeartbeat: Record<string, unknown> | null
+  platformFamily: "android" | "ios" | "other"
+  platformVerified: boolean
+  platformVerifiedAt: string | null
+  keyStorage: "platform_authenticator" | "webcrypto_nonextractable" | "unknown"
+  hasKeyAttestation: boolean
+  inspection: DeviceInspectionReport | null
+  inspectionReportedAt: string | null
 }
 
 type DeviceSummary = { total: number; awaitingPairing: number; paired: number; authorized: number; revoked: number; online: number }
@@ -64,11 +72,20 @@ type DeviceActionView = {
   result: Record<string, unknown> | null
 }
 
+type DeviceInspectionEntry = {
+  id: number
+  reportedAt: string
+  source: string
+  keyStorage: string
+  inspection: DeviceInspectionReport
+}
+
 type DeviceDiagnostics = {
   device: Device
   connection: "online" | "offline"
   session: { active: boolean; issuedAt: string | null; expiresAt: string | null; remainingSeconds: number }
   actions: DeviceActionView[]
+  inspections: DeviceInspectionEntry[]
   audit: Array<{ id: number; createdAt: string; actor: string; action: string; outcome: string; detail: Record<string, unknown> }>
 }
 
@@ -77,7 +94,43 @@ const capabilityLabels: Array<[string, string]> = [
   ["cameraInput", "Camera input"],
   ["notifications", "Notifications"],
   ["pushRegistration", "Push registration"],
+  ["hardwareBackedKeys", "Hardware-backed key"],
+  ["installedApp", "Installed app"],
 ]
+
+const inspectionApiLabels: Array<[string, string]> = [
+  ["getUserMedia", "Camera/mic capture"],
+  ["enumerateDevices", "Device enumeration"],
+  ["speechRecognition", "Speech recognition"],
+  ["notification", "Notifications"],
+  ["serviceWorker", "Service worker"],
+  ["pushManager", "Push manager"],
+  ["platformAuthenticator", "Platform authenticator"],
+  ["bluetooth", "Bluetooth"],
+  ["nfc", "NFC"],
+  ["vibration", "Vibration"],
+  ["wakeLock", "Wake lock"],
+  ["share", "Share sheet"],
+  ["indexedDb", "IndexedDB"],
+  ["webCrypto", "WebCrypto"],
+  ["screenOrientation", "Screen orientation"],
+]
+
+const keyStorageLabel: Record<Device["keyStorage"], string> = {
+  platform_authenticator: "Platform authenticator (Keystore / Secure Enclave)",
+  webcrypto_nonextractable: "Non-extractable WebCrypto P-256 key",
+  unknown: "No device key registered",
+}
+
+function formatMegabytes(value: number): string {
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} GB`
+  return `${value} MB`
+}
+
+function inspectionHeadline(inspection: DeviceInspectionReport | null): string {
+  if (!inspection) return "No inspection report yet"
+  return [inspection.manufacturer, inspection.model, inspection.osVersion].filter(Boolean).join(" · ") || inspection.platform
+}
 
 const actionLabels: Record<DeviceActionView["actionType"], string> = {
   ping: "Connectivity check",
@@ -251,7 +304,7 @@ export function DeviceManagement() {
       </div>
 
       <Notice tone="accent">
-        Registered devices are never trusted automatically. Pairing proves possession of a short-lived code; authorization is a separate owner action. SHADOWCORE HEART does not expose per-device authorization to signed service requests, so approvals are stored as local owner decisions and labelled as such. The Android companion at <span className="font-mono text-foreground">/companion</span> sends authenticated heartbeats and accepts only the three owner-approved actions below. No remote shell, surveillance or arbitrary control exists in this workstation.
+        Registered devices are never trusted automatically. Pairing proves possession of a short-lived code; authorization is a separate owner action. SHADOWCORE HEART does not expose per-device authorization to signed service requests, so approvals are stored as local owner decisions and labelled as such. The Android and iPhone companion at <span className="font-mono text-foreground">/companion</span> reports what the physical device actually detected, signs its heartbeats with a device key, and accepts only the three owner-approved actions below. No remote shell, surveillance or arbitrary control exists in this workstation.
       </Notice>
 
       {actionNotice ? <Notice tone="ok">{actionNotice}</Notice> : null}
@@ -263,7 +316,7 @@ export function DeviceManagement() {
           {actionError ? <div className="mb-3"><ErrorNote>{actionError}</ErrorNote></div> : null}
           {!isLoading && !error && devices.length === 0 ? (
             <EmptyState title="No devices registered">
-              Use the form to add a Windows, Linux, Apple, Android or other supported device. You will receive a device key and a one-time pairing code valid for 10 minutes.
+              Use the form to add a Windows, Linux, Apple (iPhone/iPad), Android or other supported device. You will receive a device key, a one-time pairing code valid for 10 minutes, and a QR code the phone scans to open the companion.
             </EmptyState>
           ) : null}
 
@@ -281,11 +334,14 @@ export function DeviceManagement() {
                       </span>
                       <div className="min-w-0">
                         <p className="truncate text-sm font-semibold text-foreground">{device.name}</p>
-                        <p className="mt-0.5 text-xs text-muted">{device.platformDetail} · {device.osVersion}</p>
+                        <p className="mt-0.5 text-xs text-muted">
+                          {device.platformDetail} · {device.inspection ? inspectionHeadline(device.inspection) : device.osVersion}
+                        </p>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
+                      {device.platformVerified ? <StatusBadge tone="ok">Platform verified</StatusBadge> : null}
                       {device.status === "authorized" ? (
                         <StatusBadge tone={connection === "online" ? "ok" : "neutral"}>{connection === "online" ? "Online" : "Offline"}</StatusBadge>
                       ) : null}
@@ -313,6 +369,15 @@ export function DeviceManagement() {
                         ? capabilityLabels.filter(([key]) => device.capabilities[key]).map(([, label]) => label).join(", ")
                         : "No companion report yet"}
                     </KeyValue>
+                    <KeyValue label="Platform verification">
+                      {device.platformVerified
+                        ? `Verified ${formatDate(device.platformVerifiedAt)} · ${device.platformFamily}`
+                        : device.inspection
+                          ? "Inspection does not match registered platform"
+                          : "No runtime inspection yet"}
+                    </KeyValue>
+                    <KeyValue label="Device key storage">{keyStorageLabel[device.keyStorage]}{device.hasKeyAttestation ? " · credential registered" : ""}</KeyValue>
+                    <KeyValue label="Inspection reported">{device.inspectionReportedAt ? `${formatDate(device.inspectionReportedAt)} (${formatRelative(device.inspectionReportedAt)})` : "Never"}</KeyValue>
                   </dl>
 
                   {device.status === "awaiting_pairing" && device.pairing ? (
@@ -359,7 +424,7 @@ export function DeviceManagement() {
                   ) : device.status === "authorized" ? (
                     <p className="mt-3 border-t border-line pt-3 text-[11px] leading-5 text-muted">Remote actions stay disabled under the monitor profile. Authorize the standard profile to allow owner-approved diagnostics.</p>
                   ) : device.status === "paired" ? (
-                    <p className="mt-3 border-t border-line pt-3 text-[11px] leading-5 text-muted">Paired but not authorized. Open <span className="font-mono text-foreground">/companion</span> on the Android phone to connect, then authorize this device to allow approved actions.</p>
+                    <p className="mt-3 border-t border-line pt-3 text-[11px] leading-5 text-muted">Paired but not authorized. Open <span className="font-mono text-foreground">/companion</span> on the Android phone or iPhone to connect, then authorize this device to allow approved actions.</p>
                   ) : null}
                 </li>
               )
@@ -409,7 +474,7 @@ export function DeviceManagement() {
                   <div className="flex flex-col items-center gap-2 rounded-xl border border-line bg-background p-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img src={qrDataUrl} alt={`Enrollment QR code for ${revealed.deviceName}`} width={220} height={220} className="rounded-lg" />
-                    <p className="flex items-center gap-1.5 text-[11px] text-muted"><QrCode className="size-3.5" aria-hidden="true" /> Scan with the Android phone camera to open the companion app pre-filled.</p>
+                    <p className="flex items-center gap-1.5 text-[11px] text-muted"><QrCode className="size-3.5" aria-hidden="true" /> Scan with the Android or iPhone camera to open the companion app pre-filled.</p>
                     <p className="break-all text-center font-mono text-[10px] leading-4 text-muted">{`${typeof window !== "undefined" ? window.location.origin : ""}/companion?code=${revealed.pairingCode}&device=${revealed.deviceKey}`}</p>
                   </div>
                 ) : null}
@@ -422,12 +487,15 @@ Content-Type: application/json
 {
   "deviceKey": "${revealed.deviceKey}",
   "pairingCode": "${revealed.pairingCode}",
-  "publicKey": "<optional Ed25519 public key PEM>",
-  "osVersion": "optional reported version"
+  "publicKey": "<P-256 or Ed25519 public key PEM, optional>",
+  "osVersion": "reported version",
+  "inspection": { "platform": "android | ios", "model": "…", "storage": { … }, "apis": { … } },
+  "keyStorage": "platform_authenticator | webcrypto_nonextractable | unknown",
+  "platformCredentialId": "<optional WebAuthn credential id>"
 }`}
                 </pre>
                 <p className="text-[11px] leading-5 text-muted">
-                  The QR code carries only the enrollment URL, the one-time pairing code and the public device key — never the long-lived device credential, which is issued once to the phone after the code is verified. The Android companion web app is available at <span className="font-mono text-foreground">/companion</span>. Windows, Linux, iOS and TV agents are not shipped yet.
+                  The QR code carries only the enrollment URL, the one-time pairing code and the public device key — never the long-lived device credential, which is issued once to the phone after the code is verified. The companion web app at <span className="font-mono text-foreground">/companion</span> enrols both Android phones and iPhone/iPad (register Apple → iPhone or iPad). Windows, Linux and TV agents are not shipped yet.
                 </p>
                 <button type="button" onClick={() => { setRevealed(null); setQrDataUrl(""); setQrError("") }} className={secondaryButtonClass}>Dismiss credentials</button>
               </div>
@@ -442,6 +510,7 @@ Content-Type: application/json
               <li className="flex items-center gap-2"><ShieldX className="size-3.5 text-danger" /> <span><span className="text-foreground">Revoked</span> — permissions cleared immediately.</span></li>
               <li className="flex items-center gap-2"><ShieldAlert className="size-3.5 text-muted" /> <span>Online/offline is derived from the last reported heartbeat; without a companion agent a paired device reports offline.</span></li>
               <li className="flex items-center gap-2"><ShieldAlert className="size-3.5 text-warn" /> <span><span className="text-foreground">Connected · unauthorized</span> — a paired device is sending heartbeats but has no permission profile yet.</span></li>
+              <li className="flex items-center gap-2"><ShieldCheck className="size-3.5 text-ok" /> <span><span className="text-foreground">Platform verified</span> — the phone reported at runtime that its OS family matches the device type you registered, and its inspection is stored below.</span></li>
             </ul>
           </Panel>
         </div>
@@ -476,7 +545,67 @@ Content-Type: application/json
                 </KeyValue>
                 <KeyValue label="Push registration">{diagnostics.device.pushRegistered ? "Registered" : "Not registered"}</KeyValue>
                 <KeyValue label="Last network">{typeof diagnostics.device.lastHeartbeat?.network === "string" ? diagnostics.device.lastHeartbeat.network : "—"}</KeyValue>
+                <KeyValue label="Platform verification">
+                  {diagnostics.device.platformVerified ? `Verified · ${diagnostics.device.platformFamily}` : "Not verified"}
+                </KeyValue>
+                <KeyValue label="Key storage">{keyStorageLabel[diagnostics.device.keyStorage]}</KeyValue>
               </dl>
+
+              {diagnostics.device.inspection ? (
+                <div className="rounded-2xl border border-line bg-surface-raised/60 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted">Device inspection report</h3>
+                    <span className="text-[11px] text-muted">
+                      Reported by the device{diagnostics.device.inspectionReportedAt ? ` · ${formatRelative(diagnostics.device.inspectionReportedAt)}` : ""}
+                    </span>
+                  </div>
+                  <dl className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <KeyValue label="Model">{inspectionHeadline(diagnostics.device.inspection)}</KeyValue>
+                    <KeyValue label="Browser">{diagnostics.device.inspection.browser || "Unknown"}</KeyValue>
+                    <KeyValue label="Storage (browser quota)">
+                      {diagnostics.device.inspection.storage
+                        ? `${formatMegabytes(diagnostics.device.inspection.storage.availableMb)} free of ${formatMegabytes(diagnostics.device.inspection.storage.quotaMb)}`
+                        : "Unavailable"}
+                    </KeyValue>
+                    <KeyValue label="Hardware">
+                      {[
+                        diagnostics.device.inspection.memory?.hardwareConcurrency ? `${diagnostics.device.inspection.memory.hardwareConcurrency} cores` : null,
+                        diagnostics.device.inspection.memory?.deviceMemoryGb ? `${diagnostics.device.inspection.memory.deviceMemoryGb} GB memory` : null,
+                        diagnostics.device.inspection.devices.cameras !== null ? `${diagnostics.device.inspection.devices.cameras} camera(s)` : null,
+                        diagnostics.device.inspection.devices.microphones !== null ? `${diagnostics.device.inspection.devices.microphones} mic(s)` : null,
+                      ].filter(Boolean).join(" · ") || "Not exposed by this browser"}
+                    </KeyValue>
+                    <KeyValue label="Network">
+                      {diagnostics.device.inspection.network
+                        ? [
+                            diagnostics.device.inspection.network.online ? "online" : "offline",
+                            diagnostics.device.inspection.network.type !== "unknown" ? diagnostics.device.inspection.network.type : null,
+                            diagnostics.device.inspection.network.effectiveType !== "unknown" ? diagnostics.device.inspection.network.effectiveType : null,
+                          ].filter(Boolean).join(" · ")
+                        : "Unavailable"}
+                    </KeyValue>
+                    <KeyValue label="Permissions">
+                      {`mic: ${diagnostics.device.inspection.permissions.microphone} · camera: ${diagnostics.device.inspection.permissions.camera} · notifications: ${diagnostics.device.inspection.permissions.notifications}`}
+                    </KeyValue>
+                    <KeyValue label="Platform authenticator">{diagnostics.device.inspection.platformAuthenticatorAvailable ? "Available" : "Not available"}</KeyValue>
+                    <KeyValue label="Installed app">{diagnostics.device.inspection.standalone ? "Yes (Home Screen)" : "Browser tab"}</KeyValue>
+                  </dl>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {inspectionApiLabels
+                      .filter(([key]) => diagnostics.device.inspection?.apis[key as keyof DeviceInspectionReport["apis"]])
+                      .map(([key, label]) => <StatusBadge key={key} tone="accent">{label}</StatusBadge>)}
+                  </div>
+                  {diagnostics.inspections.length > 1 ? (
+                    <p className="mt-3 text-[11px] text-muted">
+                      {diagnostics.inspections.length} inspection reports retained · previous report {formatDate(diagnostics.inspections[1].reportedAt)} ({diagnostics.inspections[1].source})
+                    </p>
+                  ) : null}
+                </div>
+              ) : (
+                <Notice tone="neutral">
+                  No runtime inspection has been reported yet. Open the companion on the physical Android phone or iPhone and run device inspection; nothing is inferred until the device itself reports.
+                </Notice>
+              )}
 
               <div className="grid gap-5 lg:grid-cols-2">
                 <div>
