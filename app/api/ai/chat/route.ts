@@ -2,12 +2,29 @@ import { NextRequest, NextResponse } from "next/server.js";
 
 import { routeRequest } from "../../../../lib/ai/router.ts";
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts";
-import { callShadowcoreLearning, isShadowcoreFallbackAllowed } from "../../../../lib/shadowcore-client.ts";
-import { getFx1AccountId } from "../../../../lib/fx1-account.ts";
+import { callShadowcoreLearning, isShadowcoreFallbackAllowed, type ShadowcoreEndpointResult } from "../../../../lib/shadowcore-client.ts";
+import { authorizeOwnerHeartAccess, type OwnerHeartGateFailure } from "../../../../lib/owner-heart-gate.ts";
 import { MAX_CHAT_BODY_BYTES, parseChatRequestBody } from "../../../../lib/ai/chat-contract.ts";
 
+function heartFailureAsBrainResult(gate: OwnerHeartGateFailure): ShadowcoreEndpointResult {
+  switch (gate.state) {
+    case "not_configured": return { state: "not_configured" };
+    case "configuration_error": return { state: "configuration_error" };
+    case "authentication_failed":
+    case "authentication_required": return { state: "authentication_failed" };
+    case "permission_denied": return { state: "permission_denied" };
+    case "invalid_request": return { state: "invalid_request", status: 400 };
+    case "endpoint_not_found": return { state: "endpoint_not_found", status: 404 };
+    case "rate_limited": return { state: "rate_limited", status: 429 };
+    case "service_unavailable": return { state: "service_unavailable", reason: "network_failure" };
+    case "request_rejected": return { state: "request_rejected", status: 403 };
+    case "upstream_error": return { state: "upstream_error", status: 502 };
+    case "protocol_error": return { state: "protocol_error", reason: "invalid_success_json" };
+  }
+}
+
 export async function GET(request: NextRequest) {
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
   return NextResponse.json({
@@ -17,7 +34,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!isAdminRequestAuthenticated(request)) {
+  if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401 });
   }
   try {
@@ -39,6 +56,7 @@ export async function POST(request: NextRequest) {
     const contract = parseChatRequestBody(rawBody);
     const messages = contract?.messages;
     if (!messages) return NextResponse.json({ error: "Messages must contain 1–20 user/assistant entries, end with a user message, and stay within per-message limits." }, { status: 400 });
+    let shadowcoreState: string | undefined;
     if (body.provider === "auto") {
       const requestId = crypto.randomUUID();
       const deviceId = process.env.FX1_DEVICE_ID?.trim();
@@ -49,11 +67,13 @@ export async function POST(request: NextRequest) {
       const brain = !deviceId && !deviceToken
         ? { state: "not_configured" as const }
         : await (async () => {
+        const gate = await authorizeOwnerHeartAccess(request, "brain:query", { deviceId: deviceId! });
+        if (!gate.ok) return heartFailureAsBrainResult(gate);
         const prompt = messages.map((message) => `${message.role}: ${message.content}`).join("\n\n").slice(-12_000);
         return callShadowcoreLearning("brain/query", {
-          accountId: getFx1AccountId(), deviceId, deviceToken, requestId,
-          userContext: "authenticated FX1 administrator", prompt,
-        });
+          accountId: gate.ownerSession.accountId, deviceId: gate.ownerSession.deviceId, deviceToken, requestId,
+          prompt,
+        }, { ownerSession: gate.ownerSession });
       })();
 
       if (brain.state === "response") {
@@ -98,6 +118,7 @@ export async function POST(request: NextRequest) {
       if (body.allowFallback === false) {
         return NextResponse.json({ error: "SHADOWCORE Brain is unavailable and fallback is disabled.", requestId }, { status: 503 });
       }
+      shadowcoreState = brain.state;
     }
     const result = await routeRequest({
       messages,
@@ -107,7 +128,11 @@ export async function POST(request: NextRequest) {
       allowFallback: body.allowFallback,
     });
 
-    return NextResponse.json({ ...result, backend: "white-hacker-provider" }, { status: 200 });
+    return NextResponse.json({
+      ...result,
+      backend: "white-hacker-provider",
+      ...(shadowcoreState ? { shadowcoreState } : {}),
+    }, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "AI routing request failed.";
     return NextResponse.json({ error: message }, { status: 400 });

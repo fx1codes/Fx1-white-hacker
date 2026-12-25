@@ -7,8 +7,10 @@ import { GET } from "../app/api/engine/status/route.ts"
 
 const ORIGINAL_TOKEN = process.env.FX1_LOCAL_API_TOKEN
 const ORIGINAL_SESSION_SECRET = process.env.FX1_SESSION_SECRET
+const ORIGINAL_ADMIN_EMAIL = process.env.FX1_ADMIN_EMAIL
 const ORIGINAL_FETCH = global.fetch
 const TEST_SESSION_SECRET = "test-session-secret-that-is-at-least-32-characters"
+const TEST_ADMIN_EMAIL = "fx1faucet@gmail.com"
 
 function createRequest(cookie?: string) {
   const headers = new Headers({ origin: "http://localhost:3000" })
@@ -16,9 +18,10 @@ function createRequest(cookie?: string) {
   return new NextRequest("http://localhost:3000/api/engine/status", { headers })
 }
 
-function adminCookie() {
+async function adminCookie() {
   process.env.FX1_SESSION_SECRET = TEST_SESSION_SECRET
-  return `fx1_admin_session=${createAdminSession("fx1faucet@gmail.com")}`
+  process.env.FX1_ADMIN_EMAIL = TEST_ADMIN_EMAIL
+  return `fx1_admin_session=${await createAdminSession(TEST_ADMIN_EMAIL)}`
 }
 
 test.afterEach(() => {
@@ -31,6 +34,11 @@ test.afterEach(() => {
     delete process.env.FX1_SESSION_SECRET
   } else {
     process.env.FX1_SESSION_SECRET = ORIGINAL_SESSION_SECRET
+  }
+  if (ORIGINAL_ADMIN_EMAIL === undefined) {
+    delete process.env.FX1_ADMIN_EMAIL
+  } else {
+    process.env.FX1_ADMIN_EMAIL = ORIGINAL_ADMIN_EMAIL
   }
   global.fetch = ORIGINAL_FETCH
 })
@@ -61,7 +69,7 @@ test("admin engine status requests forward the server-side token", async () => {
     })
   }
 
-  const response = await GET(createRequest(adminCookie()))
+  const response = await GET(createRequest(await adminCookie()))
 
   assert.equal(response.status, 200)
   assert.equal(fetchCalls.length, 1)

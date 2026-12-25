@@ -1,15 +1,42 @@
 @import "tailwindcss";
 
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-line: var(--line);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 :root {
   color-scheme: dark;
-  --background: #070d17;
-  --foreground: #e8eff7;
-  --fx-surface: #0c1522;
-  --fx-surface-raised: #111d2c;
-  --fx-line: rgb(148 163 184 / 14%);
-  --fx-muted: #91a2b7;
-  --fx-accent: #45d6c5;
-  --fx-blue: #7aa8ff;
+  --background: #050a1c;
+  --foreground: #f2f6ff;
+  --surface: #0a132b;
+  --surface-raised: #0f1c40;
+  --line: rgb(125 165 255 / 16%);
+  --muted: #94a6cb;
+  --accent: #4f8dff;
+  --accent-strong: #8ab6ff;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+
+  /* Legacy aliases kept so existing module components inherit the palette. */
+  --fx-surface: var(--surface);
+  --fx-surface-raised: var(--surface-raised);
+  --fx-line: var(--line);
+  --fx-muted: var(--muted);
+  --fx-accent: var(--accent);
+  --fx-blue: var(--accent-strong);
 }
 
 * {
@@ -24,7 +51,6 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-feature-settings: "ss01" on, "cv11" on;
   text-rendering: optimizeLegibility;
 }
@@ -38,13 +64,18 @@ button:disabled {
 }
 
 :focus-visible {
-  outline: 2px solid var(--fx-accent);
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
 
 ::selection {
-  background: rgb(69 214 197 / 25%);
+  background: rgb(79 141 255 / 30%);
   color: var(--foreground);
+}
+
+.fx-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(125 165 255 / 24%) transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

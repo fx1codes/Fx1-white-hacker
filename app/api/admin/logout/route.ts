@@ -1,5 +1,14 @@
 import { NextRequest, NextResponse } from "next/server.js"
-import { ADMIN_COOKIE, getAdminSessionToken, revokeAdminSession } from "../../../../lib/admin-session.ts"
+import {
+  ADMIN_COOKIE,
+  configuredAdminEmail,
+  REMEMBERED_DEVICE_COOKIE,
+  getAdminSessionToken,
+  getRememberedDeviceToken,
+  recordAuthEvent,
+  revokeAdminSession,
+  revokeRememberedDeviceByToken,
+} from "../../../../lib/admin-session.ts"
 
 function auditLogout() {
   console.info(JSON.stringify({
@@ -20,7 +29,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Request origin rejected." }, { status: 403 })
   }
   try {
-    revokeAdminSession(getAdminSessionToken(request))
+    await revokeAdminSession(getAdminSessionToken(request))
+    await revokeRememberedDeviceByToken(getRememberedDeviceToken(request))
+    await recordAuthEvent({ email: configuredAdminEmail(), action: "logout", outcome: "success" }).catch(() => undefined)
   } catch {
     return NextResponse.json({ error: "Administrator sign-out is temporarily unavailable." }, {
       status: 503,
@@ -28,13 +39,15 @@ export async function POST(request: NextRequest) {
     })
   }
   const response = NextResponse.json({ authenticated: false })
-  response.cookies.set(ADMIN_COOKIE, "", {
+  const clear = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
+    sameSite: "strict" as const,
     path: "/",
     maxAge: 0,
-  })
+  }
+  response.cookies.set(ADMIN_COOKIE, "", clear)
+  response.cookies.set(REMEMBERED_DEVICE_COOKIE, "", clear)
   response.headers.set("Cache-Control", "no-store")
   auditLogout()
   return response

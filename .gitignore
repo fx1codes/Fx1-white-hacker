@@ -16,11 +16,8 @@ eggs/
 .eggs/
 # Ignore library contents except the required FX1 source files
 lib/*
+!lib/*.ts
 !lib/ai/
-!lib/osint-catalog.ts
-!lib/crypto-lab.ts
-!lib/admin-auth-store.ts
-!lib/shadowcore-dashboard.ts
 lib/ai/*
 !lib/ai/router.ts
 !lib/ai/model-registry.ts

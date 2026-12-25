@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server"
 import { ADMIN_COOKIE, verifyAdminSession } from "./lib/admin-session"
 
-export function proxy(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const token = request.cookies.get(ADMIN_COOKIE)?.value
-  if (!verifyAdminSession(token)) {
-    return NextResponse.redirect(new URL("/admin-login", request.url))
+  if (!(await verifyAdminSession(token))) {
+    const loginUrl = new URL("/admin-login", request.url)
+    loginUrl.searchParams.set("next", request.nextUrl.pathname)
+    return NextResponse.redirect(loginUrl)
   }
 }
 
