@@ -4,9 +4,27 @@ import { useState } from "react"
 import useSWR from "swr"
 import { MonitorSmartphone, ShieldAlert, ShieldCheck, X } from "lucide-react"
 import { apiFetch, swrFetcher } from "@/lib/client-api"
+import type { FreshAuthPurpose } from "@/lib/owner-fresh-auth-shared"
+import { OWNER_REAUTH_HEADER_DISPLAY, useFreshAuthorization } from "@/components/fresh-authorization"
 import { ErrorNote, KeyValue, Panel, StatusBadge, formatDate, formatRelative, secondaryButtonClass } from "@/components/ui/primitives"
 
-type SessionInfo = { authenticated: boolean; email?: string; role?: string; expiresAt?: string; rememberedDevice?: boolean }
+type SessionInfo = {
+  authenticated: boolean
+  email?: string
+  role?: string
+  identityKind?: string
+  primaryAdministrator?: boolean
+  administrator?: boolean
+  sessionReference?: string
+  expiresAt?: string
+  rememberedDevice?: boolean
+}
+
+const SENSITIVE_SESSION_ACTIONS: Record<string, FreshAuthPurpose> = {
+  "revoke-session": "session:revoke",
+  "revoke-other-sessions": "session:revoke_others",
+  "revoke-remembered-device": "session:revoke_remembered_device",
+}
 type SessionRecord = { reference: string; email: string; deviceId: string | null; createdAt: string; expiresAt: string; lastSeenAt: string; userAgent: string | null }
 type RememberedDevice = { id: string; email: string; label: string; createdAt: string; lastUsedAt: string | null; expiresAt: string; revokedAt: string | null; userAgent: string | null; active: boolean }
 type AuthEvent = { id: number; createdAt: string; email: string | null; action: string; outcome: string; detail: Record<string, unknown> }
@@ -17,12 +35,20 @@ export function Administration() {
   const { data, error, isLoading, mutate } = useSWR<SessionsPayload>("/api/admin/sessions", swrFetcher)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState("")
+  const { requireFreshAuth, dialog } = useFreshAuthorization()
 
   async function post(action: string, extra: Record<string, unknown> = {}) {
     setActionError("")
+    const purpose = SENSITIVE_SESSION_ACTIONS[action]
+    let headers: Record<string, string> | undefined
+    if (purpose) {
+      const grant = await requireFreshAuth(purpose)
+      if (!grant) return
+      headers = { [OWNER_REAUTH_HEADER_DISPLAY]: grant }
+    }
     setBusy(true)
     try {
-      const payload = await apiFetch<SessionsPayload>("/api/admin/sessions", { method: "POST", body: JSON.stringify({ action, ...extra }) })
+      const payload = await apiFetch<SessionsPayload>("/api/admin/sessions", { method: "POST", body: JSON.stringify({ action, ...extra }), headers })
       await mutate(payload, { revalidate: false })
     } catch (caught) {
       setActionError(caught instanceof Error ? caught.message : "Action failed.")
@@ -39,9 +65,13 @@ export function Administration() {
         <Panel title="Owner identity" description="There is exactly one human owner account. Identity lives on the server; browsers only hold revocable session cookies.">
           <dl className="grid gap-4 sm:grid-cols-2">
             <KeyValue label="Owner">{session?.email ?? "…"}</KeyValue>
-            <KeyValue label="Role">Administrator (sole human entry point)</KeyValue>
+            <KeyValue label="Role">
+              {session?.identityKind === "owner" ? "Owner · Primary administrator (sole human entry point)" : "Administrator (sole human entry point)"}
+            </KeyValue>
+            <KeyValue label="Session reference"><span className="font-mono text-xs">{session?.sessionReference ?? "—"}</span></KeyValue>
             <KeyValue label="Session expires">{formatDate(session?.expiresAt)}</KeyValue>
             <KeyValue label="Remembered device on this browser">{session?.rememberedDevice ? "Yes" : "No"}</KeyValue>
+            <KeyValue label="Fresh authorization">Required for sensitive operations (5-minute password-bound grant)</KeyValue>
           </dl>
           <p className="mt-4 text-[11px] leading-5 text-muted">
             Sessions roll forward instead of expiring: each sign-in lasts a year, and every visit plus the workstation keep-alive extends it by another year once fewer than 30 days remain. A remembered browser can still renew a missing session for 30 days using a rotating, single-use device token stored as a hash. Owner records are never deleted for inactivity. Signing out revokes both the session and the remembered device on that browser.
@@ -147,6 +177,8 @@ export function Administration() {
         </div>
         {(data?.authEvents.length ?? 0) === 0 && !isLoading ? <p className="mt-3 text-xs text-muted">No sign-in events recorded yet.</p> : null}
       </Panel>
+
+      {dialog}
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server.js"
-import { UUID_PATTERN, isSameOrigin, json, readJsonObject, requireOwner } from "../../../../lib/api-helpers.ts"
+import { UUID_PATTERN, isSameOrigin, json, readJsonObject, requireFreshOwnerAuthorization, requireOwner } from "../../../../lib/api-helpers.ts"
 import {
   authorizeDevice,
   recordAuditEvent,
@@ -37,6 +37,18 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return json({ pairingCode: result.pairingCode, challengeExpiresAt: result.challengeExpiresAt })
     }
     if (action === "authorize") {
+      const fresh = requireFreshOwnerAuthorization(request, auth.owner, "device:authorize")
+      if (!fresh.ok) {
+        await recordAuditEvent({
+          actor: auth.owner.email,
+          category: "owner",
+          action: "owner_authorization_denied",
+          target: id,
+          outcome: "fresh_auth_required",
+          detail: { operation: "device:authorize" },
+        }).catch(() => undefined)
+        return fresh.response
+      }
       const result = await authorizeDevice(auth.owner.email, id, body.value.permissionProfile)
       if (!result.ok) return json({ error: result.error }, result.status ?? 400)
       await recordAuditEvent({
@@ -50,6 +62,18 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return json({ device: result.device, heart: { authorization: "not_available", note: HEART_NOTE } })
     }
     if (action === "revoke") {
+      const fresh = requireFreshOwnerAuthorization(request, auth.owner, "device:revoke")
+      if (!fresh.ok) {
+        await recordAuditEvent({
+          actor: auth.owner.email,
+          category: "owner",
+          action: "owner_authorization_denied",
+          target: id,
+          outcome: "fresh_auth_required",
+          detail: { operation: "device:revoke" },
+        }).catch(() => undefined)
+        return fresh.response
+      }
       const result = await revokeDevice(auth.owner.email, id)
       if (!result.ok) return json({ error: result.error }, result.status ?? 400)
       await recordAuditEvent({ actor: auth.owner.email, category: "device", action: "device_revoked", target: id, outcome: "success" }).catch(() => undefined)

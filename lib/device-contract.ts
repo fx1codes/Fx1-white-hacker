@@ -1,11 +1,12 @@
 import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify as cryptoVerify } from "node:crypto"
+import { validateDiagnosticProbe, type DiagnosticProbeId } from "./device-agent-policy.ts"
 import { validateInspectionReport, type DeviceInspectionReport } from "./device-inspection.ts"
 
 export { validateInspectionReport, type DeviceInspectionReport } from "./device-inspection.ts"
 
 export const DEVICE_PLATFORMS = [
   { id: "windows", label: "Windows", variants: ["Windows 11", "Windows 10", "Windows desktop", "Windows laptop"] },
-  { id: "linux", label: "Linux", variants: ["Kali Linux", "Ubuntu", "Debian", "Fedora", "Other Linux distribution"] },
+  { id: "linux", label: "Linux", variants: ["Kali Linux", "Kali Linux (WSL2)", "Ubuntu", "Debian", "Fedora", "Other Linux distribution"] },
   { id: "apple", label: "Apple", variants: ["iPhone", "iPad", "macOS (planned)"] },
   { id: "android", label: "Android", variants: ["Android smartphone", "Android tablet"] },
   { id: "other", label: "Other", variants: ["Smart TV", "Local-network device", "Other supported device"] },
@@ -132,6 +133,7 @@ export const DEVICE_ACTIONS = {
   ping: "Round-trip connectivity check",
   notify: "Show a notification with an owner-written message",
   permission_report: "Report microphone, camera and notification permission states",
+  diagnostic_probe: "Run an allowlisted read-only diagnostic probe on the companion agent",
 } as const
 export type DeviceActionType = keyof typeof DEVICE_ACTIONS
 export const DEVICE_ACTION_STATUSES = ["pending", "executed", "declined", "expired", "cancelled"] as const
@@ -223,7 +225,7 @@ export function validateHeartbeatInput(input: unknown): ValidationResult<Heartbe
   }
 }
 
-export type DeviceActionInput = { type: DeviceActionType; message: string | null }
+export type DeviceActionInput = { type: DeviceActionType; message: string | null; probe: DiagnosticProbeId | null }
 
 export function validateDeviceActionInput(input: unknown): ValidationResult<DeviceActionInput> {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Action request is required." }
@@ -235,9 +237,14 @@ export function validateDeviceActionInput(input: unknown): ValidationResult<Devi
     if (message.length < 1 || message.length > 200 || /[\u0000-\u001f\u007f]/.test(message)) {
       return { ok: false, error: "Notification message must be 1–200 printable characters." }
     }
-    return { ok: true, value: { type: "notify", message } }
+    return { ok: true, value: { type: "notify", message, probe: null } }
   }
-  return { ok: true, value: { type: record.type, message: null } }
+  if (record.type === "diagnostic_probe") {
+    const probe = validateDiagnosticProbe(record.probe)
+    if (!probe.ok) return { ok: false, error: probe.error }
+    return { ok: true, value: { type: "diagnostic_probe", message: null, probe: probe.value } }
+  }
+  return { ok: true, value: { type: record.type, message: null, probe: null } }
 }
 
 export function validateDeviceActionResponse(input: unknown, result: unknown): ValidationResult<{ actionId: string; decision: "accept" | "decline"; result: Record<string, unknown> | null }> {

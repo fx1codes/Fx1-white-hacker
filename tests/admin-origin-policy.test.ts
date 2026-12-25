@@ -13,9 +13,12 @@ import {
   REMEMBERED_DEVICE_COOKIE,
   clearAdminLoginThrottle,
   createAdminSession,
+  getAdminSessionDetails,
   hashAdminPassword,
   verifyAdminSession,
 } from "../lib/admin-session.ts"
+import { issueOwnerFreshAuthGrant } from "../lib/owner-fresh-auth.ts"
+import { OWNER_REAUTH_HEADER } from "../lib/owner-fresh-auth-shared.ts"
 
 const CANONICAL = "https://fx1-white-hacker.vercel.app"
 const APPROVED = "https://owner.fx1.example"
@@ -370,9 +373,27 @@ test("session renewal, logout and session administration enforce the same truste
     }))
     assert.equal(sessionsRejected.status, 401)
 
-    const sessionsAllowed = await sessionsPost(new NextRequest(INTERNAL_SESSIONS_URL, {
+    // Session revocation is a sensitive owner operation: it now requires a fresh
+    // authorization grant bound to the verified session reference and purpose.
+    const sessionsWithoutFreshAuth = await sessionsPost(new NextRequest(INTERNAL_SESSIONS_URL, {
       method: "POST",
       headers: { origin: CANONICAL, cookie: `${ADMIN_COOKIE}=${rolledToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "revoke-other-sessions" }),
+    }))
+    assert.equal(sessionsWithoutFreshAuth.status, 403)
+
+    const rolledDetails = await getAdminSessionDetails(rolledToken)
+    assert.ok(rolledDetails)
+    const freshGrant = issueOwnerFreshAuthGrant({ sessionReference: rolledDetails.reference, purpose: "session:revoke_others" })
+    assert.ok(freshGrant)
+    const sessionsAllowed = await sessionsPost(new NextRequest(INTERNAL_SESSIONS_URL, {
+      method: "POST",
+      headers: {
+        origin: CANONICAL,
+        cookie: `${ADMIN_COOKIE}=${rolledToken}`,
+        "content-type": "application/json",
+        [OWNER_REAUTH_HEADER]: freshGrant.grant,
+      },
       body: JSON.stringify({ action: "revoke-other-sessions" }),
     }))
     assert.equal(sessionsAllowed.status, 200)

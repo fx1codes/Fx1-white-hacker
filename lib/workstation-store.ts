@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto"
 import { ensureWorkstationSchema, getDatabase, isDatabaseConfigured, type SqlClient } from "./db.ts"
 import {
+  deviceSupportsRemoteActions,
+  evaluatePermissionProfileGrant,
+  evaluateRestrictedCommand,
+} from "./device-agent-policy.ts"
+import {
   DEVICE_ACTION_TTL_SECONDS,
   DEVICE_KEY_STORAGE,
   PAIRING_MAX_ATTEMPTS,
@@ -327,6 +332,24 @@ export async function authorizeDevice(
     return { ok: false, error: "Choose a supported permission profile (monitor or standard).", status: 400 }
   }
   const sql = await db()
+  const existing = await sql.query(
+    `SELECT id, status, platform, platform_detail FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
+    [deviceId, ownerEmail],
+  ) as DeviceRow[]
+  if (existing.length === 0) return { ok: false, error: "Device not found.", status: 404 }
+  if (String(existing[0].status) !== "paired") {
+    return { ok: false, error: "Only a paired device can be authorized. Complete pairing first.", status: 409 }
+  }
+  // Smart TVs and other companion-less records cannot receive remote actions,
+  // so the standard profile is refused server-side before anything is granted.
+  const grant = evaluatePermissionProfileGrant(
+    {
+      platform: String(existing[0].platform),
+      platformDetail: existing[0].platform_detail === null || existing[0].platform_detail === undefined ? null : String(existing[0].platform_detail),
+    },
+    permissionProfile,
+  )
+  if (!grant.allowed) return { ok: false, error: grant.reason, status: 400 }
   const rows = await sql.query(
     `UPDATE fx1_devices
      SET status = 'authorized', permission_profile = $1, authorized_at = now(), updated_at = now(),
@@ -339,6 +362,15 @@ export async function authorizeDevice(
     return { ok: false, error: "Only a paired device can be authorized. Complete pairing first.", status: 409 }
   }
   return { ok: true, device: mapDevice(rows[0]) }
+}
+
+export async function getDeviceForOwner(ownerEmail: string, deviceId: string): Promise<DeviceRecord | null> {
+  const sql = await db()
+  const rows = await sql.query(
+    `SELECT * FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
+    [deviceId, ownerEmail],
+  ) as DeviceRow[]
+  return rows.length > 0 ? mapDevice(rows[0]) : null
 }
 
 export async function revokeDevice(
@@ -540,6 +572,7 @@ export type DeviceActionRecord = {
   deviceId: string
   actionType: DeviceActionType
   message: string | null
+  probe: string | null
   status: DeviceActionStatus
   createdAt: string
   expiresAt: string
@@ -557,6 +590,7 @@ function mapAction(row: DeviceRow, now = Date.now()): DeviceActionRecord {
     deviceId: String(row.device_id),
     actionType: String(row.action_type) as DeviceActionType,
     message: row.message === null || row.message === undefined ? null : String(row.message),
+    probe: row.probe === null || row.probe === undefined ? null : String(row.probe),
     status,
     createdAt: iso(row.created_at),
     expiresAt,
@@ -773,7 +807,7 @@ export async function createDeviceAction(
   if (!validated.ok) return { ok: false, error: validated.error, status: 400 }
   const sql = await db()
   const devices = await sql.query(
-    `SELECT id, status, permission_profile FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
+    `SELECT id, status, platform, platform_detail, permission_profile FROM fx1_devices WHERE id = $1 AND owner_email = $2`,
     [deviceId, ownerEmail],
   ) as DeviceRow[]
   if (devices.length === 0) return { ok: false, error: "Device not found.", status: 404 }
@@ -784,6 +818,23 @@ export async function createDeviceAction(
   if (String(device.permission_profile) !== "standard") {
     return { ok: false, error: "The standard permission profile is required for remote actions.", status: 403 }
   }
+  const platform = String(device.platform)
+  const platformDetail = device.platform_detail === null || device.platform_detail === undefined ? null : String(device.platform_detail)
+  if (!deviceSupportsRemoteActions(platform, platformDetail)) {
+    return { ok: false, error: "This device type has no companion or agent and cannot receive remote actions.", status: 403 }
+  }
+  let probe: string | null = null
+  if (validated.value.type === "diagnostic_probe") {
+    const evaluation = evaluateRestrictedCommand(
+      { platform, platformDetail, status: String(device.status), permissionProfile: String(device.permission_profile) },
+      validated.value.probe,
+    )
+    if (!evaluation.allowed) {
+      const status = evaluation.code === "probe_not_allowlisted" ? 400 : evaluation.code === "device_not_authorized" ? 409 : 403
+      return { ok: false, error: evaluation.reason, status }
+    }
+    probe = evaluation.probe
+  }
   await sql.query(
     `UPDATE fx1_device_actions SET status = 'expired'
      WHERE device_id = $1 AND status = 'pending' AND expires_at <= now()`,
@@ -791,10 +842,10 @@ export async function createDeviceAction(
   )
   const expiresAt = new Date(Date.now() + DEVICE_ACTION_TTL_SECONDS * 1000).toISOString()
   const rows = await sql.query(
-    `INSERT INTO fx1_device_actions (id, device_id, owner_email, action_type, message, status, expires_at, created_by)
-     VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
+    `INSERT INTO fx1_device_actions (id, device_id, owner_email, action_type, message, probe, status, expires_at, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
      RETURNING *`,
-    [randomUUID(), deviceId, ownerEmail, validated.value.type, validated.value.message, expiresAt, ownerEmail],
+    [randomUUID(), deviceId, ownerEmail, validated.value.type, validated.value.message, probe, expiresAt, ownerEmail],
   ) as DeviceRow[]
   return { ok: true, action: mapAction(rows[0]) }
 }

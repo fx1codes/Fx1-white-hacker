@@ -40,12 +40,13 @@ import {
   secondaryButtonClass,
 } from "@/components/ui/primitives"
 
-type ActionType = "ping" | "notify" | "permission_report"
+type ActionType = "ping" | "notify" | "permission_report" | "diagnostic_probe"
 
 type PendingAction = {
   id: string
   type: ActionType
   message: string | null
+  probe?: string | null
   expiresAt: string
 }
 
@@ -695,7 +696,9 @@ export function DeviceCompanion() {
     try {
       let result: Record<string, unknown> | undefined
       if (decision === "accept") {
-        if (action.type === "ping") {
+        if (action.type === "diagnostic_probe") {
+          throw new Error("Diagnostic probes run on the Windows or Kali/WSL2 companion agent, not in this browser. Decline this action here.")
+        } else if (action.type === "ping") {
           result = { acknowledged: true, clientTime: new Date().toISOString() }
         } else if (action.type === "notify") {
           if (typeof Notification === "undefined") throw new Error("Notifications are not supported on this device.")
@@ -879,7 +882,13 @@ export function DeviceCompanion() {
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-foreground">
-                            {action.type === "ping" ? "Connectivity check (ping)" : action.type === "notify" ? "Show notification" : "Permission report"}
+                            {action.type === "ping"
+                              ? "Connectivity check (ping)"
+                              : action.type === "notify"
+                                ? "Show notification"
+                                : action.type === "diagnostic_probe"
+                                  ? `Diagnostic probe (${action.probe ?? "unspecified"})`
+                                  : "Permission report"}
                           </p>
                           {action.message ? <p className="mt-1 break-words rounded-lg border border-line bg-background px-3 py-2 text-xs leading-5 text-foreground">{action.message}</p> : null}
                           <p className="mt-1 text-[11px] text-muted">Expires {formatDate(action.expiresAt)} · from the WHITE HACKER owner</p>

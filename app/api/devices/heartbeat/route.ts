@@ -52,6 +52,7 @@ export async function POST(request: NextRequest) {
         id: action.id,
         type: action.actionType,
         message: action.message,
+        probe: action.probe,
         expiresAt: action.expiresAt,
       })),
     })

@@ -6,7 +6,9 @@ import QRCode from "qrcode"
 import { KeyRound, Laptop, Plus, QrCode, RefreshCw, Send, ShieldAlert, ShieldCheck, ShieldX, Stethoscope } from "lucide-react"
 import { apiFetch, swrFetcher } from "@/lib/client-api"
 import { DEVICE_PLATFORMS, PERMISSION_PROFILES, deriveConnectionState, type DevicePlatform, type PermissionProfile } from "@/lib/device-contract"
+import { DIAGNOSTIC_PROBE_IDS, AGENT_DIAGNOSTIC_PROBES } from "@/lib/device-agent-policy"
 import type { DeviceInspectionReport } from "@/lib/device-inspection"
+import { OWNER_REAUTH_HEADER_DISPLAY, useFreshAuthorization } from "@/components/fresh-authorization"
 import {
   EmptyState,
   ErrorNote,
@@ -62,8 +64,9 @@ type DeviceSummary = { total: number; awaitingPairing: number; paired: number; a
 
 type DeviceActionView = {
   id: string
-  actionType: "ping" | "notify" | "permission_report"
+  actionType: "ping" | "notify" | "permission_report" | "diagnostic_probe"
   message: string | null
+  probe?: string | null
   status: "pending" | "executed" | "declined" | "expired" | "cancelled"
   createdAt: string
   expiresAt: string
@@ -136,6 +139,7 @@ const actionLabels: Record<DeviceActionView["actionType"], string> = {
   ping: "Connectivity check",
   notify: "Notification",
   permission_report: "Permission report",
+  diagnostic_probe: "Read-only diagnostic probe",
 }
 
 const statusMeta: Record<Device["status"], { label: string; tone: Tone }> = {
@@ -163,6 +167,7 @@ export function DeviceManagement() {
   const [diagnostics, setDiagnostics] = useState<DeviceDiagnostics | null>(null)
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false)
   const [diagnosticsError, setDiagnosticsError] = useState("")
+  const { requireFreshAuth, dialog: freshAuthDialog } = useFreshAuthorization()
 
   const devices = data?.devices ?? []
   const summary = data?.summary
@@ -204,18 +209,40 @@ export function DeviceManagement() {
     setActionError("")
     setActionNotice("")
     let message: string | undefined
+    let probe: string | undefined
     if (type === "notify") {
       const input = window.prompt("Notification text for the device (max 200 characters)", "WHITE HACKER check-in")
       if (!input?.trim()) return
       message = input.trim()
     }
-    const description = type === "ping" ? "connectivity check (ping)" : type === "notify" ? `notification “${message}”` : "permission report"
-    if (!window.confirm(`Queue an owner-approved ${description} for ${device.name}? The device holder must also confirm it visibly on the phone before it runs.`)) return
+    if (type === "diagnostic_probe") {
+      const input = window.prompt(
+        `Allowlisted read-only probes only: ${DIAGNOSTIC_PROBE_IDS.map((id) => `${id} (${AGENT_DIAGNOSTIC_PROBES[id].label})`).join(", ")}`,
+        "os_identity",
+      )
+      if (!input?.trim()) return
+      if (!(DIAGNOSTIC_PROBE_IDS as readonly string[]).includes(input.trim())) {
+        setActionError(`That probe is not allowlisted. Choose one of: ${DIAGNOSTIC_PROBE_IDS.join(", ")}. Arbitrary commands and arguments are never accepted.`)
+        return
+      }
+      probe = input.trim()
+    }
+    const description = type === "ping"
+      ? "connectivity check (ping)"
+      : type === "notify"
+        ? `notification “${message}”`
+        : type === "diagnostic_probe"
+          ? `read-only diagnostic probe (${probe})`
+          : "permission report"
+    if (!window.confirm(`Queue an owner-approved ${description} for ${device.name}? The device holder must also confirm it visibly on the device before it runs.`)) return
+    const grant = await requireFreshAuth("device:action_queue")
+    if (!grant) return
     setBusyId(device.id)
     try {
       await apiFetch(`/api/devices/${device.id}/actions`, {
         method: "POST",
-        body: JSON.stringify({ type, ...(message ? { message } : {}), confirmed: true }),
+        headers: { [OWNER_REAUTH_HEADER_DISPLAY]: grant },
+        body: JSON.stringify({ type, ...(message ? { message } : {}), ...(probe ? { probe } : {}), confirmed: true }),
       })
       setActionNotice(`Action queued for ${device.name}. It expires in 5 minutes and waits for visible confirmation on the device.`)
       if (diagnosticsId === device.id) await openDiagnostics(device)
@@ -268,10 +295,17 @@ export function DeviceManagement() {
       extra = { name: nextName.trim() }
     }
     if (action === "revoke" && !window.confirm(`Revoke ${device.name}? It will lose all permissions immediately.`)) return
+    let headers: Record<string, string> | undefined
+    if (action === "authorize" || action === "revoke") {
+      const grant = await requireFreshAuth(action === "authorize" ? "device:authorize" : "device:revoke")
+      if (!grant) return
+      headers = { [OWNER_REAUTH_HEADER_DISPLAY]: grant }
+    }
     setBusyId(device.id)
     try {
       const result = await apiFetch<{ pairingCode?: string; challengeExpiresAt?: string }>(`/api/devices/${device.id}`, {
         method: "PATCH",
+        headers,
         body: JSON.stringify({ action, ...extra }),
       })
       if (action === "new-code" && result.pairingCode) {
@@ -304,7 +338,7 @@ export function DeviceManagement() {
       </div>
 
       <Notice tone="accent">
-        Registered devices are never trusted automatically. Pairing proves possession of a short-lived code; authorization is a separate owner action. SHADOWCORE HEART does not expose per-device authorization to signed service requests, so approvals are stored as local owner decisions and labelled as such. The Android and iPhone companion at <span className="font-mono text-foreground">/companion</span> reports what the physical device actually detected, signs its heartbeats with a device key, and accepts only the three owner-approved actions below. No remote shell, surveillance or arbitrary control exists in this workstation.
+        Registered devices are never trusted automatically. Pairing proves possession of a short-lived code; authorization is a separate owner action that now requires fresh owner authorization (re-enter the owner password). SHADOWCORE HEART does not expose per-device authorization to signed service requests, so approvals are stored as local owner decisions and labelled as such. The Android and iPhone companion at <span className="font-mono text-foreground">/companion</span> reports what the physical device actually detected and signs its heartbeats with a device key. Windows and Kali/WSL2 agents may only run the four allowlisted read-only probes below. Smart TVs cannot be authorized with the standard profile. No remote shell, surveillance or arbitrary control exists in this workstation.
       </Notice>
 
       {actionNotice ? <Notice tone="ok">{actionNotice}</Notice> : null}
@@ -420,6 +454,11 @@ export function DeviceManagement() {
                       <button type="button" disabled={busy} onClick={() => void queueAction(device, "permission_report")} className={secondaryButtonClass}>
                         <Send className="size-4" /> Permission report
                       </button>
+                      {device.platform === "windows" || device.platform === "linux" ? (
+                        <button type="button" disabled={busy} onClick={() => void queueAction(device, "diagnostic_probe")} className={secondaryButtonClass}>
+                          <Send className="size-4" /> Restricted probe
+                        </button>
+                      ) : null}
                     </div>
                   ) : device.status === "authorized" ? (
                     <p className="mt-3 border-t border-line pt-3 text-[11px] leading-5 text-muted">Remote actions stay disabled under the monitor profile. Authorize the standard profile to allow owner-approved diagnostics.</p>
@@ -650,6 +689,8 @@ Content-Type: application/json
           ) : null}
         </Panel>
       ) : null}
+
+      {freshAuthDialog}
     </div>
   )
 }
