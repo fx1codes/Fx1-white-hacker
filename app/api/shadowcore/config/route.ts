@@ -17,6 +17,7 @@ import {
   writePortalShadowcoreConfig,
 } from "../../../../lib/shadowcore-config-store.ts"
 import { recordAuditEvent } from "../../../../lib/workstation-store.ts"
+import { buildShadowcoreActivationChecklist } from "../../../../lib/shadowcore-activation.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 const MAX_CONFIG_BODY_BYTES = 24_576
@@ -40,6 +41,13 @@ function buildReport(env: ShadowcoreConfigEnvironment, portal: PortalSnapshot) {
     mandatoryPermissions: [...SHADOWCORE_MANDATORY_PERMISSIONS],
     ownerIdentity: describeOwnerIdentityMapping(),
     activationSteps: [...SHADOWCORE_ACTIVATION_STEPS],
+    activationChecklist: buildShadowcoreActivationChecklist({
+      checks: evaluation.checks,
+      publicKeyFingerprint: evaluation.publicKeyFingerprint,
+      deviceCredential: evaluation.deviceCredential,
+      diagnostics: null,
+      revocations: null,
+    }),
     portalStore: {
       available: portal.available,
       configured: portal.configured,

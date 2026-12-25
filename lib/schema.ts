@@ -175,6 +175,7 @@ export const WORKSTATION_SCHEMA: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS fx1_device_actions_device_idx ON fx1_device_actions (device_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS fx1_device_actions_status_idx ON fx1_device_actions (status, expires_at)`,
+  `ALTER TABLE fx1_device_actions ADD COLUMN IF NOT EXISTS probe TEXT`,
 
   /* Physical-device inspection reports and hardware-backed key storage (additive). */
   `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS inspection JSONB`,

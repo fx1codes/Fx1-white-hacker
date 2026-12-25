@@ -4,11 +4,27 @@ import useSWR from "swr"
 import { Activity, ArrowUpRight, Bot, Cpu, Database, Eye, Fingerprint, KeyRound, Radio, Shield, TerminalSquare } from "lucide-react"
 import { swrFetcher } from "@/lib/client-api"
 import { shadowcoreStatusCopy, type ShadowcoreDashboardStatus } from "@/lib/shadowcore-dashboard"
-import { ErrorNote, Panel, StatTile, StatusBadge, formatDate, formatRelative, secondaryButtonClass, type Tone } from "@/components/ui/primitives"
+import { ErrorNote, KeyValue, Panel, StatTile, StatusBadge, formatDate, formatRelative, secondaryButtonClass, type Tone } from "@/components/ui/primitives"
 
 type Overview = {
   shadowcore: { state: string; checkedAt?: string; configuration: { origin: boolean; keyId: boolean; privateKey: boolean; originHost: string | null } }
   ownerAuth: { configured: boolean }
+  owner: {
+    recognized: boolean
+    state: string
+    email: string | null
+    role: string
+    administrator: boolean
+    primaryAdministrator: boolean
+    sessionReference: string | null
+    sessionExpiresAt: string | null
+    rememberedDevice: boolean
+    detail: string
+  }
+  ecosystem: {
+    summary: { targets: number; registered: number; authorized: number; online: number; pendingApproval: number }
+    entries: Array<{ targetId: string; label: string; state: string; connection: string; registered: boolean }>
+  }
   database: { configured: boolean; operational: boolean }
   engine: { configured: boolean }
   deviceCredential: { configured: boolean }
@@ -134,6 +150,55 @@ export function OverviewDashboard({
         <StatTile label="Devices authorised" value={data ? `${data.devices.authorized}/${data.devices.total}` : "—"} hint={data ? `${data.devices.awaitingPairing} awaiting pairing · ${data.devices.online} online` : "Loading registry"} />
         <StatTile label="Saved conversations" value={data?.conversations ?? "—"} hint="Owner-scoped AI workstation history" />
         <StatTile label="Owner sign-in" value={isLoading ? "…" : data?.ownerAuth.configured ? "Configured" : "Unavailable"} tone={data?.ownerAuth.configured ? "ok" : "warn"} hint={data?.database.operational ? "Durable store operational" : data?.database.configured ? "Database unreachable" : "No database configured"} />
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+        <Panel
+          title="Recognized owner"
+          description="Server-derived identity. Browsers only hold a revocable session cookie."
+          actions={
+            <button type="button" onClick={() => onNavigate("owner")} className="text-xs text-accent hover:text-accent-strong">Owner &amp; device control</button>
+          }
+        >
+          <dl className="grid gap-4 sm:grid-cols-2">
+            <KeyValue label="Owner">{data?.owner.email ?? "—"}</KeyValue>
+            <KeyValue label="Role">{data?.owner.primaryAdministrator ? "Owner · Primary administrator" : "Not recognized"}</KeyValue>
+            <KeyValue label="Authorization state">
+              <StatusBadge tone={data?.owner.recognized ? "ok" : "warn"}>{data?.owner.recognized ? "Recognized" : (data?.owner.state ?? "Unknown").replace(/_/g, " ")}</StatusBadge>
+            </KeyValue>
+            <KeyValue label="Session">
+              {data?.owner.sessionReference ? `${data.owner.sessionReference} · ${data.owner.rememberedDevice ? "remembered device" : "session only"}` : "No verified session"}
+            </KeyValue>
+          </dl>
+          {data?.owner.sessionExpiresAt ? (
+            <p className="mt-3 text-[11px] leading-5 text-muted">Session expiry {formatDate(data.owner.sessionExpiresAt)}. Sensitive operations require re-entering the owner password.</p>
+          ) : null}
+        </Panel>
+
+        <Panel title="Device ecosystem" description="Five target devices; readiness comes only from real registered records.">
+          {(data?.ecosystem.entries.length ?? 0) === 0 ? (
+            <p className="text-xs text-muted">No ecosystem data yet. Register devices in Device management.</p>
+          ) : (
+            <ul className="grid gap-2 sm:grid-cols-2">
+              {data?.ecosystem.entries.map((entry) => {
+                const tone: Tone = entry.state === "authorized" ? "ok"
+                  : entry.state === "paired" || entry.state === "awaiting_pairing" ? "warn"
+                    : entry.state === "revoked" ? "danger" : "neutral"
+                return (
+                  <li key={entry.targetId} className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised/50 px-3 py-2 text-xs">
+                    <span className="truncate text-foreground">{entry.label}</span>
+                    <StatusBadge tone={tone}>{entry.state.replace(/_/g, " ")}</StatusBadge>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          {data ? (
+            <p className="mt-3 text-[11px] leading-5 text-muted">
+              {data.ecosystem.summary.registered} of {data.ecosystem.summary.targets} targets registered · {data.ecosystem.summary.authorized} authorized · {data.ecosystem.summary.pendingApproval} awaiting approval
+            </p>
+          ) : null}
+        </Panel>
       </div>
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">

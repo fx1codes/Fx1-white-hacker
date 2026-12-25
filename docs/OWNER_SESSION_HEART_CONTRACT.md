@@ -42,7 +42,7 @@ Claims:
 | `sessionRef` | First 24 hex characters of the SHA-256 owner-session ID hash (matches WHITE HACKER session reference and audit logs). |
 | `accountId` | Mapped SHADOWCORE account (`fx1_<64 lowercase hex>`), matching the request body `accountId`. |
 | `deviceId` | Mapped device identifier, matching the request body `deviceId`. |
-| `scopes` | One scope per privileged request: `brain:query`, `learning:read`, `learning:write`, `learning:review`, `observations:write`, `feedback:write`, `devices:manage`. |
+| `scopes` | One scope per privileged request: `brain:query`, `learning:read`, `learning:write`, `learning:review`, `observations:write`, `feedback:write`, `devices:read`, `devices:manage`. |
 | `requestNonce` | Must equal the service request `X-FX1-Nonce`. Prevents replay on a different request; the service channel also rejects reused nonces. |
 | `issuedAt` / `expiresAt` | Unix seconds. Default lifetime 60 s, maximum 120 s. |
 | `jti` | Random 32-character identifier for audit correlation. |

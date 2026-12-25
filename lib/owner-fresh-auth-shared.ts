@@ -1,0 +1,66 @@
+/**
+ * Shared fresh-authorization contract for the owner step-up flow.
+ * Safe to import from client components (no Node.js modules).
+ */
+
+export const OWNER_REAUTH_HEADER = "x-fx1-owner-reauth"
+export const OWNER_REAUTH_HEADER_DISPLAY = "X-FX1-Owner-Reauth"
+export const OWNER_FRESH_AUTH_TTL_SECONDS = 300
+
+export const OWNER_FRESH_AUTH_PURPOSES = {
+  "device:authorize": {
+    label: "Authorize a device",
+    description: "Granting a paired device a permission profile is a sensitive owner operation.",
+  },
+  "device:revoke": {
+    label: "Revoke a device",
+    description: "Revoking a device clears its credential and cancels pending actions immediately.",
+  },
+  "device:capability_request": {
+    label: "Request a SHADOWCORE capability for a device",
+    description: "A signed SHADOWCORE request is issued on the owner's behalf for an authorized device.",
+  },
+  "device:action_queue": {
+    label: "Queue an approved device action",
+    description: "Queueing an action sends an instruction that the device holder must confirm.",
+  },
+  "session:revoke": {
+    label: "Revoke an owner session",
+    description: "Ending another session signs that browser out immediately.",
+  },
+  "session:revoke_others": {
+    label: "Revoke all other owner sessions",
+    description: "Every other active owner session is signed out immediately.",
+  },
+  "session:revoke_remembered_device": {
+    label: "Forget a remembered device",
+    description: "The browser loses its ability to renew the owner session.",
+  },
+  "shadowcore:config_write": {
+    label: "Change SHADOWCORE configuration",
+    description: "Encrypted service credentials can be written or cleared.",
+  },
+} as const
+
+export type FreshAuthPurpose = keyof typeof OWNER_FRESH_AUTH_PURPOSES
+
+export const FRESH_AUTH_PURPOSES = Object.keys(OWNER_FRESH_AUTH_PURPOSES) as FreshAuthPurpose[]
+
+export function isFreshAuthPurpose(value: unknown): value is FreshAuthPurpose {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(OWNER_FRESH_AUTH_PURPOSES, value)
+}
+
+export function describeFreshAuthPurpose(purpose: FreshAuthPurpose): { label: string; description: string } {
+  return OWNER_FRESH_AUTH_PURPOSES[purpose]
+}
+
+/** Operations that always require a fresh (step-up) owner authorization. */
+export const SENSITIVE_OWNER_OPERATIONS: Array<{ operation: string; purpose: FreshAuthPurpose }> = [
+  { operation: "PATCH /api/devices/:id (authorize)", purpose: "device:authorize" },
+  { operation: "PATCH /api/devices/:id (revoke)", purpose: "device:revoke" },
+  { operation: "POST /api/devices/:id/actions", purpose: "device:action_queue" },
+  { operation: "POST /api/devices/:id/capabilities", purpose: "device:capability_request" },
+  { operation: "POST /api/admin/sessions (revoke-session)", purpose: "session:revoke" },
+  { operation: "POST /api/admin/sessions (revoke-other-sessions)", purpose: "session:revoke_others" },
+  { operation: "POST /api/admin/sessions (revoke-remembered-device)", purpose: "session:revoke_remembered_device" },
+]

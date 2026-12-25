@@ -34,6 +34,10 @@ export async function GET(request: NextRequest) {
     authenticated: true,
     email: session.email,
     role: "admin",
+    identityKind: "owner",
+    primaryAdministrator: true,
+    administrator: true,
+    sessionReference: session.reference,
     expiresAt: new Date(expiresAt * 1000).toISOString(),
     rememberedDevice: session.deviceId !== null,
   }, { headers: noStore })

@@ -16,6 +16,14 @@ import {
 } from "../../../../lib/admin-auth-store.ts"
 import { propagateShadowcoreRevocations, recordOwnerSessionRevocation } from "../../../../lib/shadowcore-revocations.ts"
 import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
+import { requireFreshOwnerAuthorization } from "../../../../lib/api-helpers.ts"
+import type { FreshAuthPurpose } from "../../../../lib/owner-fresh-auth-shared.ts"
+
+const SESSION_REVOCATION_PURPOSES: Record<string, FreshAuthPurpose> = {
+  "revoke-session": "session:revoke",
+  "revoke-other-sessions": "session:revoke_others",
+  "revoke-remembered-device": "session:revoke_remembered_device",
+}
 
 const noStore = { "Cache-Control": "no-store" }
 
@@ -82,6 +90,20 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Administrator identity is not configured." }, { status: 503, headers: noStore })
   }
   const current = await getAdminSessionDetails(getAdminSessionToken(request))
+
+  const freshPurpose = SESSION_REVOCATION_PURPOSES[action]
+  if (freshPurpose) {
+    const fresh = requireFreshOwnerAuthorization(request, { email: ownerEmail, reference: current?.reference ?? "" }, freshPurpose)
+    if (!fresh.ok) {
+      await recordAuthEvent({
+        email: ownerEmail,
+        action: "owner_authorization_denied",
+        outcome: "fresh_auth_required",
+        detail: { operation: freshPurpose },
+      }).catch(() => undefined)
+      return fresh.response
+    }
+  }
 
   try {
     if (action === "revoke-session") {

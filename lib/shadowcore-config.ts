@@ -52,6 +52,7 @@ export const SHADOWCORE_REQUESTABLE_PERMISSIONS = [
   "learning:review",
   "observations:write",
   "feedback:write",
+  "devices:read",
   "devices:manage",
 ] as const
 

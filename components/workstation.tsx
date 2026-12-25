@@ -32,6 +32,7 @@ import { ShadowcoreWorkstation } from "@/components/shadowcore-workstation"
 import { SecurityOperations } from "@/components/security-operations"
 import { ReconnaissanceInvestigations } from "@/components/reconnaissance"
 import { DeviceManagement } from "@/components/device-management"
+import { OwnerDeviceControl } from "@/components/owner-device-control"
 import { NetworkIntelligence } from "@/components/network-intelligence"
 import { SentinelMonitor } from "@/components/sentinel-monitor"
 import { MemoryIntelligence } from "@/components/memory-intelligence"
@@ -45,6 +46,7 @@ const logoUrl = "https://hebbkx1anhila5yf.public.blob.vercel-storage.com/IMG_755
 
 type SectionId =
   | "overview"
+  | "owner"
   | "shadowcore"
   | "memory"
   | "voice"
@@ -65,6 +67,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
     label: "Overview",
     items: [
       { id: "overview", label: "Overview dashboard", description: "Workstation status and organ topology", icon: LayoutDashboard },
+      { id: "owner", label: "Owner & device control", description: "Owner recognition, ecosystem and approvals", icon: Fingerprint },
     ],
   },
   {
@@ -114,7 +117,7 @@ export function Workstation() {
 
   const { data: engine, error: engineError } = useSWR<EngineStatus>("/api/engine/status", swrFetcher, { refreshInterval: 30_000 })
   // Revalidating this endpoint keeps the rolling owner session alive while the workstation stays open.
-  const { data: session } = useSWR<{ authenticated: boolean; email?: string; expiresAt?: string }>("/api/admin/session", swrFetcher, { refreshInterval: 60 * 60 * 1000 })
+  const { data: session } = useSWR<{ authenticated: boolean; email?: string; expiresAt?: string; identityKind?: string; primaryAdministrator?: boolean }>("/api/admin/session", swrFetcher, { refreshInterval: 60 * 60 * 1000 })
   const engineConnected = engine?.status === "ready"
 
   useEffect(() => {
@@ -174,6 +177,7 @@ export function Workstation() {
 
   const page =
     section === "overview" ? <OverviewDashboard status={shadowcoreStatus} onNavigate={navigate} /> :
+    section === "owner" ? <OwnerDeviceControl onNavigate={navigate} /> :
     section === "shadowcore" ? <ShadowcoreWorkstation status={shadowcoreStatus} /> :
     section === "memory" ? <MemoryIntelligence /> :
     section === "voice" ? <VoiceVision onNavigate={navigate} /> :
@@ -274,7 +278,9 @@ export function Workstation() {
             <div className="flex size-9 shrink-0 items-center justify-center rounded-full border border-accent/30 bg-accent/10 text-[10px] font-semibold tracking-wider text-accent-strong">FX</div>
             <div className="min-w-0">
               <p className="truncate text-xs font-medium text-foreground">{session?.email ?? "Owner"}</p>
-              <p className="truncate text-[10px] text-muted">Sole administrator session</p>
+              <p className="truncate text-[10px] text-muted">
+                {session?.identityKind === "owner" ? "Owner · primary administrator" : "Sole administrator session"}
+              </p>
             </div>
             <button
               type="button"
@@ -311,7 +317,7 @@ export function Workstation() {
           <div className="flex shrink-0 items-center gap-2">
             <span className="hidden items-center gap-2 rounded-full border border-line bg-surface-raised/60 px-3 py-1.5 text-[10px] text-muted sm:inline-flex">
               <span className="size-1.5 rounded-full bg-ok" aria-hidden="true" />
-              OWNER SESSION
+              OWNER · PRIMARY ADMIN
             </span>
           </div>
         </header>

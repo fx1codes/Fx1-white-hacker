@@ -3,7 +3,7 @@
 import useSWR from "swr"
 import { RefreshCw, ShieldCheck } from "lucide-react"
 import { swrFetcher } from "@/lib/client-api"
-import { ShadowcoreConfiguration, type ShadowcoreConfigCheck } from "@/components/shadowcore-configuration"
+import { ShadowcoreConfiguration, type ShadowcoreActivationChecklist, type ShadowcoreConfigCheck } from "@/components/shadowcore-configuration"
 import { ErrorNote, KeyValue, Notice, Panel, StatusBadge, formatDate, formatRelative, primaryButtonClass, type Tone } from "@/components/ui/primitives"
 
 type CheckState = "verified" | "not_configured" | "configuration_error" | "authentication_failed" | "permission_denied" | "endpoint_missing" | "rate_limited" | "unavailable" | "rejected"
@@ -48,6 +48,7 @@ type Diagnostics = {
   status: { state: CheckState; checkedAt: string | null }
   learning: { state: CheckState; storage: string | null }
   capabilities: DeclaredCapabilities
+  activationChecklist: ShadowcoreActivationChecklist
   contractCapabilities: ReadonlyArray<{ id: string; label: string; endpoint: string; permission: string; exposed: boolean; note: string }>
   history: Array<{ id: number; createdAt: string; state: string; verifyState: string | null; statusState: string | null; learningState: string | null; durationMs: number | null }>
   ownerAuthorization?: {
@@ -208,7 +209,7 @@ export function SettingsIntegrations() {
         ) : null}
       </Panel>
 
-      <ShadowcoreConfiguration onSaved={() => void mutate()} />
+      <ShadowcoreConfiguration activationChecklist={data?.activationChecklist ?? null} onSaved={() => void mutate()} />
 
       <Panel
         title="Owner revocation outbox"

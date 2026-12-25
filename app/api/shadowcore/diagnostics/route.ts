@@ -9,6 +9,7 @@ import {
 } from "../../../../lib/shadowcore-revocations.ts"
 import { isSameOrigin, json, requireOwner } from "../../../../lib/api-helpers.ts"
 import { listShadowcoreProbes, recordAuditEvent, recordShadowcoreProbe } from "../../../../lib/workstation-store.ts"
+import { buildShadowcoreActivationChecklist } from "../../../../lib/shadowcore-activation.ts"
 
 const INTEGRATION_VERSION = "FX1-SERVICE-REQUEST-V1"
 
@@ -38,6 +39,17 @@ export async function GET(request: NextRequest) {
   const startedAt = Date.now()
   const diagnostics = await diagnoseShadowcore()
   const durationMs = Date.now() - startedAt
+  const activationChecklist = buildShadowcoreActivationChecklist({
+    checks: diagnostics.configurationChecks,
+    publicKeyFingerprint: diagnostics.publicKeyFingerprint,
+    deviceCredential: {
+      configured: diagnostics.deviceCredential.configured,
+      valid: diagnostics.deviceCredential.valid,
+      anyPresent: diagnostics.deviceCredential.deviceIdPresent || diagnostics.deviceCredential.tokenPresent,
+    },
+    diagnostics,
+    revocations: revocationSummary,
+  })
 
   let history: Awaited<ReturnType<typeof listShadowcoreProbes>> = []
   let recorded = false
@@ -72,6 +84,7 @@ export async function GET(request: NextRequest) {
     history,
     integrationVersion: INTEGRATION_VERSION,
     deviceCredentialsConfigured: diagnostics.deviceCredential.configured,
+    activationChecklist,
     contractCapabilities: CAPABILITIES,
     ownerAuthorization: {
       assertionVersion: OWNER_SESSION_ASSERTION_VERSION,

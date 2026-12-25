@@ -2,6 +2,8 @@
 
 WHITE HACKER keeps an owner-scoped device registry in its own database. A device is never trusted because it was registered: pairing and authorisation are two separate steps, and every step is audited.
 
+> For the five-device ecosystem matrix (Windows laptop, Kali/WSL2, iPhone, itel Android, Samsung UE37D6500), restricted command permissions and the owner-mediated SHADOWCORE authorization chain, see [`DEVICE_ECOSYSTEM.md`](DEVICE_ECOSYSTEM.md). Owner authorisation and revocation now also require fresh owner authorization (re-entering the owner password for a 5-minute purpose-bound grant).
+
 ## Supported device categories
 
 | Platform | Device types |
@@ -99,6 +101,9 @@ Reports are stored on `fx1_devices.inspection`, have their own history in `fx1_d
 
 ## Honest limits
 
+- **Windows / Kali / WSL2 agents are not shipped.** Their enrollment, signed-heartbeat and restricted probe contracts are ready: an owner-authorized `standard` agent device may only be queued one of the four allowlisted read-only probes (`os_identity`, `network_interfaces`, `disk_usage`, `uptime`). No shell, arguments, file transfer or arbitrary command exists.
+- **Smart TV (Samsung UE37D6500) is capability-profile-only.** It cannot redeem a pairing code or run a companion; the standard profile and remote actions are refused server-side. Only the monitor profile is available and no TV control is implemented.
+- **Website companion cannot run diagnostic probes.** The phone companion shows `diagnostic_probe` actions if one is ever queued to it and refuses to run them; probes belong to the desktop agent.
 - SHADOWCORE does not expose per-device HEART authorisation to the signed service identity, and its service-side device registration endpoint always refuses. WHITE HACKER therefore does not claim HEART approved a personal device.
 - The companion is a web app (installable PWA), not a native APK/IPA. It cannot call the Android Keystore or iOS Secure Enclave APIs directly; it reaches them only through the WebAuthn platform authenticator described above.
 - Push notifications: the Notification API works in the foreground once granted. Background push needs a configured push service (VAPID/FCM/APNs) which is not configured, so `pushRegistration` is reported `false` and not claimed. On iPhone, web notifications require the companion added to the Home Screen on iOS 16.4+; the UI says so.
