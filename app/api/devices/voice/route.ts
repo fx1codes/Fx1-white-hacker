@@ -3,9 +3,10 @@ import { json, readJsonObject } from "../../../../lib/api-helpers.ts"
 import { extractDeviceCredential, recordDeviceVoiceTranscript } from "../../../../lib/workstation-store.ts"
 
 /**
- * Optional device-to-workstation voice transcript delivery. Audio never leaves
- * the Android device: only the transcript text the person explicitly chooses
- * to send is recorded in the owner's device audit history.
+ * Optional device-to-workstation voice transcript delivery. Audio is handled by
+ * the phone's browser speech service, not WHITE HACKER; only the transcript
+ * text the person explicitly chooses to send is recorded in the owner's device
+ * audit history.
  */
 export async function POST(request: NextRequest) {
   const contentType = request.headers.get("content-type") ?? ""

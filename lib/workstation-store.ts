@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { ensureWorkstationSchema, getDatabase, isDatabaseConfigured, type SqlClient } from "./db.ts"
 import {
   DEVICE_ACTION_TTL_SECONDS,
+  DEVICE_KEY_STORAGE,
   PAIRING_MAX_ATTEMPTS,
   PAIRING_TTL_SECONDS,
   deviceSessionExpiry,
   deviceTokenMatches,
+  familyForDevice,
   generateDeviceToken,
   generatePairingCode,
   hashDeviceToken,
@@ -15,14 +17,20 @@ import {
   pairingCodeMatches,
   validateDeviceActionInput,
   validateDeviceActionResponse,
+  validateDeviceHeartbeatProof,
   validateDeviceInput,
   validateDevicePublicKey,
+  validateEnrollmentMetadata,
   validateHeartbeatInput,
+  validateInspectionReport,
   validateVoiceTranscript,
   type DeviceActionStatus,
   type DeviceActionType,
   type DeviceCapabilities,
+  type DeviceHeartbeatProof,
   type DeviceInput,
+  type DeviceInspectionReport,
+  type DeviceKeyStorage,
   type DevicePlatform,
   type DeviceStatus,
   type PermissionProfile,
@@ -144,6 +152,24 @@ export type DeviceRecord = {
   capabilities: DeviceCapabilities
   pushRegistered: boolean
   lastHeartbeat: Record<string, unknown> | null
+  platformFamily: "android" | "ios" | "other"
+  platformVerified: boolean
+  platformVerifiedAt: string | null
+  keyStorage: DeviceKeyStorage
+  hasKeyAttestation: boolean
+  inspection: DeviceInspectionReport | null
+  inspectionReportedAt: string | null
+}
+
+function inspectionFromRow(value: unknown): DeviceInspectionReport | null {
+  if (value === null || value === undefined) return null
+  const parsed = validateInspectionReport(asRecord(value))
+  return parsed.ok ? parsed.value : null
+}
+
+function keyStorageFromRow(value: unknown): DeviceKeyStorage {
+  const raw = typeof value === "string" ? value : "unknown"
+  return (DEVICE_KEY_STORAGE as readonly string[]).includes(raw) ? raw as DeviceKeyStorage : "unknown"
 }
 
 type DeviceRow = Record<string, unknown>
@@ -177,6 +203,13 @@ function mapDevice(row: DeviceRow): DeviceRecord {
     capabilities: asRecord(row.capabilities) as DeviceCapabilities,
     pushRegistered: Boolean(row.push_registered),
     lastHeartbeat: row.last_heartbeat === null || row.last_heartbeat === undefined ? null : asRecord(row.last_heartbeat),
+    platformFamily: familyForDevice(String(row.platform), row.platform_detail === null || row.platform_detail === undefined ? null : String(row.platform_detail)),
+    platformVerified: Boolean(row.platform_verified_at),
+    platformVerifiedAt: isoOrNull(row.platform_verified_at),
+    keyStorage: keyStorageFromRow(row.key_storage),
+    hasKeyAttestation: Boolean(row.key_attestation),
+    inspection: inspectionFromRow(row.inspection),
+    inspectionReportedAt: isoOrNull(row.inspection_reported_at),
   }
 }
 
@@ -337,13 +370,26 @@ export async function revokeDevice(
 }
 
 export type EnrollmentResult =
-  | { ok: true; deviceId: string; status: "paired"; pairedAt: string; deviceToken: string; tokenExpiresAt: string }
-  | { ok: false; reason: "invalid_request" | "invalid_or_expired_code" | "rate_limited" | "already_paired" }
+  | {
+      ok: true
+      deviceId: string
+      status: "paired"
+      pairedAt: string
+      deviceToken: string
+      tokenExpiresAt: string
+      platformFamily: "android" | "ios" | "other"
+      platformVerified: boolean
+      keyStorage: DeviceKeyStorage
+      inspectionReported: boolean
+    }
+  | { ok: false; reason: "invalid_request" | "invalid_or_expired_code" | "rate_limited" | "already_paired" | "platform_mismatch" }
 
 /**
  * Device-side enrollment. The device proves possession of the short-lived pairing
  * code that the owner generated for its device key. Enrollment only reaches the
- * `paired` state; authorization stays an explicit owner action.
+ * `paired` state; authorization stays an explicit owner action. The device also
+ * reports what it actually detected at runtime (inspection), which is accepted
+ * only when its OS family matches the owner's registration for that device key.
  */
 export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
   const record = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : null
@@ -352,17 +398,27 @@ export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
   }
   const publicKey = validateDevicePublicKey(record.publicKey)
   if (!publicKey.ok) return { ok: false, reason: "invalid_request" }
+  const metadata = validateEnrollmentMetadata(record)
+  if (!metadata.ok) return { ok: false, reason: "invalid_request" }
   const osVersion = typeof record.osVersion === "string" ? record.osVersion.trim().slice(0, 60) : ""
+  const inspection = metadata.value.inspection
+  const reportedOsVersion = inspection?.osVersion ? inspection.osVersion.slice(0, 60) : osVersion
 
   const sql = await db()
   const devices = await sql.query(
-    `SELECT id, status FROM fx1_devices WHERE device_key = $1`,
+    `SELECT id, owner_email, status, platform, platform_detail FROM fx1_devices WHERE device_key = $1`,
     [record.deviceKey],
   ) as DeviceRow[]
   if (devices.length === 0) return { ok: false, reason: "invalid_or_expired_code" }
   const device = devices[0]
   if (String(device.status) === "revoked") return { ok: false, reason: "invalid_or_expired_code" }
   if (String(device.status) !== "awaiting_pairing") return { ok: false, reason: "already_paired" }
+
+  const platformFamily = familyForDevice(String(device.platform), device.platform_detail === null || device.platform_detail === undefined ? null : String(device.platform_detail))
+  if (inspection && inspection.platform !== platformFamily) {
+    return { ok: false, reason: "platform_mismatch" }
+  }
+  const platformVerified = Boolean(inspection) && platformFamily !== "other" && inspection?.platform === platformFamily
 
   const challenges = await sql.query(
     `SELECT id, code_hash, expires_at, attempts
@@ -392,18 +448,49 @@ export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
   const deviceToken = generateDeviceToken()
   const now = Date.now()
   const tokenExpiresAt = deviceSessionExpiry(now, now)
+  const credentialId = metadata.value.platformCredentialId
+  const attestation = credentialId
+    ? {
+        type: "platform_authenticator",
+        credentialIdHash: createHash("sha256").update(credentialId, "utf8").digest("hex"),
+        transports: ["internal"],
+        registeredAt: new Date(now).toISOString(),
+      }
+    : null
   const updated = await sql.query(
     `UPDATE fx1_devices
      SET status = 'paired', paired_at = now(), last_seen_at = now(), updated_at = now(),
          public_key = COALESCE($1, public_key),
          os_version = CASE WHEN $2 <> '' THEN $2 ELSE os_version END,
-         device_token_hash = $3, device_token_issued_at = now(), device_token_expires_at = $4
-     WHERE id = $5 AND status = 'awaiting_pairing'
-     RETURNING id, paired_at`,
-    [publicKey.value, osVersion, hashDeviceToken(deviceToken), tokenExpiresAt, String(device.id)],
+         device_token_hash = $3, device_token_issued_at = now(), device_token_expires_at = $4,
+         inspection = COALESCE($5::jsonb, inspection),
+         inspection_reported_at = CASE WHEN $5::jsonb IS NOT NULL THEN now() ELSE inspection_reported_at END,
+         key_storage = CASE WHEN $6 <> 'unknown' THEN $6 ELSE key_storage END,
+         key_attestation = COALESCE($7::jsonb, key_attestation),
+         platform_verified_at = CASE WHEN $8::boolean THEN now() ELSE platform_verified_at END
+     WHERE id = $9 AND status = 'awaiting_pairing'
+     RETURNING id, paired_at, key_storage`,
+    [
+      publicKey.value,
+      reportedOsVersion,
+      hashDeviceToken(deviceToken),
+      tokenExpiresAt,
+      inspection ? JSON.stringify(inspection) : null,
+      metadata.value.keyStorage,
+      attestation ? JSON.stringify(attestation) : null,
+      platformVerified,
+      String(device.id),
+    ],
   ) as DeviceRow[]
   await sql.query(`UPDATE fx1_device_pairing_challenges SET consumed_at = now() WHERE id = $1`, [challengeId])
   if (updated.length === 0) return { ok: false, reason: "already_paired" }
+  if (inspection) {
+    await sql.query(
+      `INSERT INTO fx1_device_inspections (device_id, owner_email, key_storage, source, inspection)
+       VALUES ($1, $2, $3, 'enrollment', $4::jsonb)`,
+      [String(device.id), String(device.owner_email), metadata.value.keyStorage, JSON.stringify(inspection)],
+    ).catch(() => undefined)
+  }
   return {
     ok: true,
     deviceId: String(updated[0].id),
@@ -411,6 +498,10 @@ export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
     pairedAt: iso(updated[0].paired_at),
     deviceToken,
     tokenExpiresAt,
+    platformFamily,
+    platformVerified,
+    keyStorage: keyStorageFromRow(updated[0].key_storage),
+    inspectionReported: inspection !== null,
   }
 }
 
@@ -476,28 +567,71 @@ function mapAction(row: DeviceRow, now = Date.now()): DeviceActionRecord {
 }
 
 export type HeartbeatResult =
-  | { ok: true; device: DeviceRecord; authorized: boolean; pendingActions: DeviceActionRecord[]; tokenExpiresAt: string }
-  | { ok: false; reason: "invalid_or_expired_credential" | "invalid_request" | "not_enrolled" }
+  | {
+      ok: true
+      device: DeviceRecord
+      authorized: boolean
+      pendingActions: DeviceActionRecord[]
+      tokenExpiresAt: string
+      platformVerified: boolean
+      keyStorage: DeviceKeyStorage
+    }
+  | { ok: false; reason: "invalid_or_expired_credential" | "invalid_signature" | "invalid_request" | "not_enrolled" }
 
-export async function recordDeviceHeartbeat(deviceKey: unknown, token: unknown, input: unknown): Promise<HeartbeatResult> {
+export async function recordDeviceHeartbeat(
+  deviceKey: unknown,
+  token: unknown,
+  input: unknown,
+  proof?: DeviceHeartbeatProof,
+): Promise<HeartbeatResult> {
   const validated = validateHeartbeatInput(input)
   if (!validated.ok) return { ok: false, reason: "invalid_request" }
   const auth = await authenticateDeviceRecord(deviceKey, token)
   if (!auth.ok) return { ok: false, reason: "invalid_or_expired_credential" }
   if (auth.device.status !== "paired" && auth.device.status !== "authorized") return { ok: false, reason: "not_enrolled" }
 
+  const storedPublicKey = typeof auth.row.public_key === "string" && auth.row.public_key.length > 0 ? auth.row.public_key : null
+  if (storedPublicKey) {
+    const verified = validateDeviceHeartbeatProof(
+      storedPublicKey,
+      auth.device.deviceKey,
+      proof ?? { signature: null, timestamp: null, bodySha256: null },
+    )
+    if (!verified) return { ok: false, reason: "invalid_signature" }
+  }
+
+  const heartbeat = validated.value
+  const inspection = heartbeat.inspection
+  if (inspection && inspection.platform !== auth.device.platformFamily) {
+    return { ok: false, reason: "invalid_request" }
+  }
+  const platformVerifiedNow = Boolean(inspection) && auth.device.platformFamily !== "other"
+  const previousInspection = inspectionFromRow(auth.row.inspection)
+  const inspectionChanged = inspection !== null && JSON.stringify(previousInspection) !== JSON.stringify(inspection)
+
   const sql = await db()
   const now = Date.now()
   const issuedAtMs = auth.row.device_token_issued_at ? Date.parse(iso(auth.row.device_token_issued_at)) : now
   const tokenExpiresAt = deviceSessionExpiry(Number.isFinite(issuedAtMs) ? issuedAtMs : now, now)
-  const heartbeat = validated.value
   const reported = {
     reportedAt: new Date(now).toISOString(),
     appVersion: heartbeat.appVersion,
-    osVersion: heartbeat.osVersion,
+    osVersion: inspection?.osVersion || heartbeat.osVersion,
     network: heartbeat.network,
     capabilities: heartbeat.capabilities,
     pushRegistered: heartbeat.pushToken !== null,
+    inspection: inspection
+      ? {
+          platform: inspection.platform,
+          model: inspection.model,
+          manufacturer: inspection.manufacturer,
+          browser: inspection.browser,
+          storage: inspection.storage,
+          network: inspection.network,
+          permissions: inspection.permissions,
+          platformAuthenticatorAvailable: inspection.platformAuthenticatorAvailable,
+        }
+      : null,
   }
   const updated = await sql.query(
     `UPDATE fx1_devices
@@ -508,22 +642,52 @@ export async function recordDeviceHeartbeat(deviceKey: unknown, token: unknown, 
          os_version = CASE WHEN $4 <> '' THEN $4 ELSE os_version END,
          push_token = COALESCE($5, push_token),
          push_registered = CASE WHEN $5 IS NOT NULL THEN TRUE ELSE push_registered END,
-         device_token_expires_at = $6
-     WHERE id = $7 AND status IN ('paired', 'authorized')
+         device_token_expires_at = $6,
+         inspection = CASE WHEN $7::jsonb IS NOT NULL THEN $7::jsonb ELSE inspection END,
+         inspection_reported_at = CASE WHEN $7::jsonb IS NOT NULL THEN now() ELSE inspection_reported_at END,
+         platform_verified_at = CASE WHEN $8::boolean THEN COALESCE(platform_verified_at, now()) ELSE platform_verified_at END
+     WHERE id = $9 AND status IN ('paired', 'authorized')
      RETURNING *`,
     [
       heartbeat.appVersion,
       JSON.stringify(heartbeat.capabilities),
       JSON.stringify(reported),
-      heartbeat.osVersion,
+      inspection?.osVersion || heartbeat.osVersion,
       heartbeat.pushToken,
       tokenExpiresAt,
+      inspection ? JSON.stringify(inspection) : null,
+      platformVerifiedNow,
       auth.device.id,
     ],
   ) as DeviceRow[]
   if (updated.length === 0) return { ok: false, reason: "not_enrolled" }
   const device = mapDevice(updated[0])
   const authorized = device.status === "authorized"
+
+  if (inspectionChanged && inspection) {
+    await sql.query(
+      `INSERT INTO fx1_device_inspections (device_id, owner_email, key_storage, source, inspection)
+       VALUES ($1, $2, $3, 'heartbeat', $4::jsonb)`,
+      [device.id, device.ownerEmail, device.keyStorage, JSON.stringify(inspection)],
+    ).catch(() => undefined)
+    await recordAuditEvent({
+      actor: `device:${device.id}`,
+      category: "device",
+      action: "device_inspection_reported",
+      target: device.id,
+      outcome: "recorded",
+      detail: {
+        platform: inspection.platform,
+        model: inspection.model,
+        manufacturer: inspection.manufacturer,
+        osVersion: inspection.osVersion,
+        browser: inspection.browser,
+        keyStorage: device.keyStorage,
+        platformAuthenticatorAvailable: inspection.platformAuthenticatorAvailable,
+        storage: inspection.storage,
+      },
+    }).catch(() => undefined)
+  }
 
   const pendingActions: DeviceActionRecord[] = []
   if (authorized && device.permissionProfile === "standard") {
@@ -540,7 +704,15 @@ export async function recordDeviceHeartbeat(deviceKey: unknown, token: unknown, 
       }
     }
   }
-  return { ok: true, device, authorized, pendingActions, tokenExpiresAt }
+  return {
+    ok: true,
+    device,
+    authorized,
+    pendingActions,
+    tokenExpiresAt,
+    platformVerified: device.platformVerified,
+    keyStorage: device.keyStorage,
+  }
 }
 
 export async function revokeDeviceSession(
@@ -687,11 +859,20 @@ export async function respondToDeviceAction(
   return { ok: true, action: mapAction(updated[0]) }
 }
 
+export type DeviceInspectionEntry = {
+  id: number
+  reportedAt: string
+  source: string
+  keyStorage: DeviceKeyStorage
+  inspection: DeviceInspectionReport
+}
+
 export type DeviceDiagnostics = {
   device: DeviceRecord
   connection: "online" | "offline"
   session: { active: boolean; issuedAt: string | null; expiresAt: string | null; remainingSeconds: number }
   actions: DeviceActionRecord[]
+  inspections: DeviceInspectionEntry[]
   audit: AuditEvent[]
 }
 
@@ -710,6 +891,24 @@ export async function getDeviceDiagnostics(ownerEmail: string, deviceId: string)
     [deviceId],
   ) as DeviceRow[]
   const actions = await listDeviceActions(ownerEmail, deviceId, 10)
+  const inspectionRows = await sql.query(
+    `SELECT id, reported_at, source, key_storage, inspection
+     FROM fx1_device_inspections WHERE device_id = $1 AND owner_email = $2
+     ORDER BY id DESC LIMIT 10`,
+    [deviceId, ownerEmail],
+  ) as DeviceRow[]
+  const inspections: DeviceInspectionEntry[] = []
+  for (const row of inspectionRows) {
+    const inspection = inspectionFromRow(row.inspection)
+    if (!inspection) continue
+    inspections.push({
+      id: Number(row.id),
+      reportedAt: iso(row.reported_at),
+      source: String(row.source),
+      keyStorage: keyStorageFromRow(row.key_storage),
+      inspection,
+    })
+  }
   const expiresMs = device.credentialExpiresAt ? Date.parse(device.credentialExpiresAt) : NaN
   const remainingSeconds = Number.isFinite(expiresMs) ? Math.max(0, Math.round((expiresMs - Date.now()) / 1000)) : 0
   return {
@@ -724,6 +923,7 @@ export async function getDeviceDiagnostics(ownerEmail: string, deviceId: string)
       remainingSeconds,
     },
     actions,
+    inspections,
     audit: auditRows.map((row) => ({
       id: Number(row.id),
       createdAt: iso(row.created_at),

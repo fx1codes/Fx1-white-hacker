@@ -167,4 +167,21 @@ export const WORKSTATION_SCHEMA: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS fx1_device_actions_device_idx ON fx1_device_actions (device_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS fx1_device_actions_status_idx ON fx1_device_actions (status, expires_at)`,
+
+  /* Physical-device inspection reports and hardware-backed key storage (additive). */
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS inspection JSONB`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS inspection_reported_at TIMESTAMPTZ`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS key_storage TEXT NOT NULL DEFAULT 'unknown'`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS key_attestation JSONB`,
+  `ALTER TABLE fx1_devices ADD COLUMN IF NOT EXISTS platform_verified_at TIMESTAMPTZ`,
+  `CREATE TABLE IF NOT EXISTS fx1_device_inspections (
+    id BIGSERIAL PRIMARY KEY,
+    device_id UUID NOT NULL REFERENCES fx1_devices(id) ON DELETE CASCADE,
+    owner_email TEXT NOT NULL,
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    key_storage TEXT NOT NULL DEFAULT 'unknown',
+    source TEXT NOT NULL DEFAULT 'heartbeat',
+    inspection JSONB NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS fx1_device_inspections_device_idx ON fx1_device_inspections (device_id, reported_at DESC)`,
 ]

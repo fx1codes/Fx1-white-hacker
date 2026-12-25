@@ -19,9 +19,15 @@ export async function POST(request: NextRequest) {
   if (!deviceKey || !token) return json({ error: "Device credential is invalid or session expired." }, 401)
 
   try {
-    const result = await recordDeviceHeartbeat(deviceKey, token, body.value)
+    const proof = {
+      signature: request.headers.get("x-device-signature"),
+      timestamp: request.headers.get("x-device-timestamp"),
+      bodySha256: body.rawSha256,
+    }
+    const result = await recordDeviceHeartbeat(deviceKey, token, body.value, proof)
     if (!result.ok) {
-      if (result.reason === "invalid_request") return json({ error: "Heartbeat payload is invalid." }, 400)
+      if (result.reason === "invalid_request") return json({ error: "Heartbeat payload is invalid or its inspection does not match the registered platform." }, 400)
+      if (result.reason === "invalid_signature") return json({ error: "Device signature is missing or invalid. Use the companion that holds this device's key." }, 401)
       if (result.reason === "invalid_or_expired_credential") {
         return json({ error: "Device credential is invalid or session expired." }, 401)
       }
@@ -30,12 +36,18 @@ export async function POST(request: NextRequest) {
     return json({
       deviceId: result.device.id,
       name: result.device.name,
+      platform: result.device.platform,
+      platformDetail: result.device.platformDetail,
+      platformFamily: result.device.platformFamily,
+      platformVerified: result.platformVerified,
+      keyStorage: result.keyStorage,
       status: result.device.status,
       authorized: result.authorized,
       permissionProfile: result.device.permissionProfile,
       connection: "online",
       lastSeenAt: result.device.lastSeenAt,
       tokenExpiresAt: result.tokenExpiresAt,
+      requiresSignedHeartbeats: result.device.hasPublicKey,
       pendingActions: result.pendingActions.map((action) => ({
         id: action.id,
         type: action.actionType,
