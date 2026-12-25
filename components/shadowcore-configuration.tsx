@@ -31,6 +31,21 @@ export type ShadowcoreConfigCheck = {
   secret: boolean
 }
 
+export type ShadowcoreActivationItem = {
+  id: string
+  label: string
+  state: "complete" | "pending" | "blocked" | "unverified"
+  verifiedBy: "configuration" | "signed_probe" | "revocation_queue" | null
+  detail: string
+}
+
+export type ShadowcoreActivationChecklist = {
+  items: ShadowcoreActivationItem[]
+  complete: number
+  total: number
+  readyForActivation: boolean
+}
+
 export type ShadowcoreConfigReport = {
   checks: ShadowcoreConfigCheck[]
   missing: string[]
@@ -44,6 +59,7 @@ export type ShadowcoreConfigReport = {
   mandatoryPermissions: string[]
   ownerIdentity: { accountId: string | null; accountSource: string; deviceId: string | null; deviceConfigured: boolean }
   activationSteps: Array<{ title: string; detail: string }>
+  activationChecklist: ShadowcoreActivationChecklist
   portalStore: {
     available: boolean
     configured: boolean
@@ -85,7 +101,26 @@ function stateFor(check: ShadowcoreConfigCheck): { tone: Tone; label: string } {
   return { tone: "ok", label: "Valid" }
 }
 
-export function ShadowcoreConfiguration({ onSaved }: { onSaved?: () => void }) {
+const CHECKLIST_STATE: Record<ShadowcoreActivationItem["state"], { tone: Tone; label: string }> = {
+  complete: { tone: "ok", label: "Complete" },
+  pending: { tone: "warn", label: "Action required" },
+  blocked: { tone: "danger", label: "Blocked" },
+  unverified: { tone: "neutral", label: "Not verified yet" },
+}
+
+const VERIFIED_BY_LABEL: Record<NonNullable<ShadowcoreActivationItem["verifiedBy"]>, string> = {
+  configuration: "configuration",
+  signed_probe: "signed probe",
+  revocation_queue: "revocation queue",
+}
+
+export function ShadowcoreConfiguration({
+  onSaved,
+  activationChecklist,
+}: {
+  onSaved?: () => void
+  activationChecklist?: ShadowcoreActivationChecklist | null
+}) {
   const { data, error, isLoading, mutate } = useSWR<ShadowcoreConfigReport>("/api/shadowcore/config", swrFetcher)
   const [values, setValues] = useState<Record<string, string>>({})
   const [allowLoopback, setAllowLoopback] = useState(false)
@@ -98,6 +133,7 @@ export function ShadowcoreConfiguration({ onSaved }: { onSaved?: () => void }) {
 
   const checkFor = (field: string) => data?.checks.find((check) => check.field === field)
   const selectedPermissions = permissions ?? data?.requestedPermissions ?? []
+  const checklist = activationChecklist ?? data?.activationChecklist ?? null
 
   function updateValue(field: string, value: string) {
     setValues((previous) => ({ ...previous, [field]: value }))
@@ -162,13 +198,46 @@ export function ShadowcoreConfiguration({ onSaved }: { onSaved?: () => void }) {
 
   return (
     <Panel
-      title="Activation checklist"
+      title="SHADOWCORE activation"
       description="Validated against the live SHADOWCORE contract. Values saved here are encrypted server-side (AES-256-GCM) and are never returned to the browser."
     >
       {isLoading ? <p className="text-sm text-muted">Validating SHADOWCORE configuration…</p> : null}
       {error ? <ErrorNote>Configuration status failed: {error instanceof Error ? error.message : "unknown error"}</ErrorNote> : null}
       {data ? (
         <div className="flex flex-col gap-5">
+          {checklist ? (
+            <section aria-labelledby="shadowcore-activation-checklist-heading" className="rounded-xl border border-line bg-surface-raised/40 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 id="shadowcore-activation-checklist-heading" className="text-sm font-semibold text-foreground">Activation checklist</h3>
+                  <p className="mt-0.5 text-[11px] leading-4 text-muted">
+                    Nine steps from key configuration to a verified, synchronized service identity. SHADOWCORE-facing steps stay unverified until a real signed probe succeeds.
+                  </p>
+                </div>
+                <StatusBadge tone={checklist.readyForActivation ? "ok" : checklist.complete === 0 ? "neutral" : "warn"}>
+                  {checklist.complete} / {checklist.total} complete
+                </StatusBadge>
+              </div>
+              <ol className="mt-3 flex flex-col gap-1.5">
+                {checklist.items.map((item) => {
+                  const state = CHECKLIST_STATE[item.state]
+                  return (
+                    <li key={item.id} className="rounded-xl border border-line px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-foreground">{item.label}</p>
+                        <StatusBadge tone={state.tone}>{state.label}</StatusBadge>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-4 text-muted">{item.detail}</p>
+                      {item.verifiedBy ? (
+                        <p className="mt-0.5 font-mono text-[10px] text-muted/80">verified by: {VERIFIED_BY_LABEL[item.verifiedBy]}</p>
+                      ) : null}
+                    </li>
+                  )
+                })}
+              </ol>
+            </section>
+          ) : null}
+
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-raised/50 px-3 py-2.5">
               <div>

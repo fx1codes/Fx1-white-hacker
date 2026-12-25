@@ -14,7 +14,8 @@
     "start": "next start",
     "lint": "eslint --ignore-pattern .pytest_cache --ignore-pattern .venv --ignore-pattern .venv-kali --ignore-pattern .next",
     "auth:hash-password": "node scripts/hash-admin-password.mjs",
-    "shadowcore:keygen": "node scripts/generate-shadowcore-key.mjs"
+    "shadowcore:keygen": "node scripts/generate-shadowcore-key.mjs",
+    "shadowcore:import-key": "node scripts/import-shadowcore-key.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

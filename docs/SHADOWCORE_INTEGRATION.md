@@ -55,6 +55,81 @@ Configuration values come from one of two server-side sources:
 
 If `FX1_SESSION_SECRET` is absent the portal store is disabled and the checklist says so; environment configuration still works.
 
+### Activation checklist
+
+`Settings & integrations` → **SHADOWCORE activation** shows a nine-step checklist derived from the validated configuration and the last signed probe (`activationChecklist` on `/api/shadowcore/diagnostics` and `/api/shadowcore/config`). Each step is `Complete`, `Action required`, `Blocked` or `Not verified yet` and records whether it was satisfied by configuration, a signed probe or the revocation queue:
+
+1. **Private key configured** — `SHADOWCORE_SERVICE_PRIVATE_KEY` is a valid Ed25519 PKCS#8 PEM (the derived public key fingerprint is shown; private material is never returned).
+2. **Service key ID configured** — `SHADOWCORE_SERVICE_KEY_ID` matches the SHADOWCORE key ID pattern.
+3. **Public key registered in SHADOWCORE** — completed only after HEART accepts a real signed request for the configured key ID.
+4. **Service identity authenticated** — HEART authenticated the `white-hacker` service identity with a valid `FX1-SERVICE-REQUEST-V1` signature.
+5. **HEART verified** — HEART `auth/verify` returned the mandatory scopes (`service:verify`, `service:status:read`).
+6. **BRAIN authorized** — HEART grants `brain:query`, the FX1 device credential has valid format, and the signed `/capabilities` declaration is verified. The probe never triggers inference.
+7. **MIND available** — the signed `learning/status` probe verified MIND learning storage.
+8. **Device enrolled** — `FX1_DEVICE_ID` and `FX1_DEVICE_TOKEN` are configured with valid formats (enrollment itself is approved by the FX1 account owner in SHADOWCORE; the first device-authorized BRAIN/MIND call proves it end to end).
+9. **Revocations synchronized** — no revocation is pending or failed in the outbox; queued records stay pending until SHADOWCORE confirms delivery.
+
+Configuration-only steps (1, 2, 8) can complete locally. Every SHADOWCORE-facing step (3–7, 9) stays `Not verified yet`, `Action required` or `Blocked` until a real signed request returns the expected response — the checklist never reports SHADOWCORE as connected before then.
+
+### Importing the generated service identity
+
+The generated key ID is `white-hacker-5682645665f0`. Its matching private key file stays outside the repository on the owner's Windows computer (`C:\Users\User\SHADOWCORE-WHITE-HACKER-KEYS\service-private.pem`). Never send the private key through chat, source control, logs, API responses or browser bundles.
+
+`scripts/import-shadowcore-key.mjs` (`pnpm shadowcore:import-key`) validates the key file locally, derives the public key and fingerprint, optionally verifies the public/private pair against a public key PEM, and writes `SHADOWCORE_SERVICE_KEY_ID` and `SHADOWCORE_SERVICE_PRIVATE_KEY` into a git-ignored local env file. The private key value is never displayed.
+
+Copy/paste procedure in PowerShell on the Windows computer that holds the key (from the WHITE HACKER repository root; adjust the path):
+
+```powershell
+Set-Location C:\path\to\Fx1-white-hacker
+$keys = Join-Path $env:USERPROFILE 'SHADOWCORE-WHITE-HACKER-KEYS'
+$keyFile = Join-Path $keys 'service-private.pem'
+
+# 1) Validate the key and check the public/private pair against service-public.pem.
+#    Omit the --public-key-file line if that file is not in the keys folder.
+node .\scripts\import-shadowcore-key.mjs `
+  --key-file $keyFile `
+  --key-id 'white-hacker-5682645665f0' `
+  --public-key-file (Join-Path $keys 'service-public.pem')
+
+# 2) Import into the git-ignored local .env.local. The private key is never displayed.
+node .\scripts\import-shadowcore-key.mjs `
+  --key-file $keyFile `
+  --key-id 'white-hacker-5682645665f0' `
+  --target-env .\.env.local
+
+# 3) Restrict the local env file to the current Windows user.
+icacls .\.env.local /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
+```
+
+Then add the non-secret values to the same `.env.local`: `SHADOWCORE_ORIGIN=https://<shadowcore-host>` and, after the FX1 account owner enrolls the deployment in SHADOWCORE, `FX1_DEVICE_ID`, `FX1_DEVICE_TOKEN` and optionally `FX1_ACCOUNT_ID`. Restart `pnpm dev` and run a probe.
+
+Session-only alternative (nothing written to disk; visible to this user's processes until the terminal closes):
+
+```powershell
+$env:SHADOWCORE_SERVICE_KEY_ID = 'white-hacker-5682645665f0'
+$env:SHADOWCORE_SERVICE_PRIVATE_KEY = Get-Content -Raw -LiteralPath "$env:USERPROFILE\SHADOWCORE-WHITE-HACKER-KEYS\service-private.pem"
+```
+
+Portal alternative: in `Settings & integrations` → **SHADOWCORE activation** → **Configure from the portal**, paste the PEM into *Ed25519 signing private key (PKCS#8 PEM)*, leave the key ID field valid and save. Values are encrypted server-side with AES-256-GCM (HKDF key from `FX1_SESSION_SECRET`) and environment variables remain authoritative over the portal store. Only do this against a server you control; never paste the key into chat.
+
+Do not write the private key to `.env.example` or any other tracked file — the import script refuses to do so.
+
+### Configuring the same credential on Vercel later
+
+No production changes are made as part of preparation. When activation on Vercel is approved, configure the same values as server-only Vercel environment variables (Project → Settings → Environment Variables, mark them **Sensitive**, Production and Preview):
+
+- `SHADOWCORE_ORIGIN`, `SHADOWCORE_SERVICE_KEY_ID`, `SHADOWCORE_SERVICE_PRIVATE_KEY`
+- `FX1_DEVICE_ID`, `FX1_DEVICE_TOKEN` and optionally `FX1_ACCOUNT_ID`
+
+Or from PowerShell with the Vercel CLI, piping the file so the private key is never printed:
+
+```powershell
+vercel env add SHADOWCORE_SERVICE_KEY_ID production
+Get-Content -Raw -LiteralPath "$env:USERPROFILE\SHADOWCORE-WHITE-HACKER-KEYS\service-private.pem" | vercel env add SHADOWCORE_SERVICE_PRIVATE_KEY production
+```
+
+`vercel env pull` can load those variables into the git-ignored `.env.local` on a developer machine. Environment variables override the encrypted portal store, so keep the same credential in only one authoritative source per deployment; do not save it to both. Vercel's build and server runtimes never expose these variables to the browser.
+
 ## Revocation delivery
 
 Revocations are written locally first (`fx1_shadowcore_revocations`), deduplicated by idempotency key, and delivered only to the documented SHADOWCORE owner-session revocation endpoint. A record becomes `delivered` only after a 2xx confirmation; transient failures and `404` (endpoint not deployed) keep it `pending` and retryable; `401` stays pending so a key rotation does not strand it. SHADOWCORE `5be026f` does not expose that endpoint, so owner-session and remembered-device records remain queued. `/learning/devices/revoke` targets devices enrolled in the SHADOWCORE FX1 account and is not used for WHITE HACKER local devices.
