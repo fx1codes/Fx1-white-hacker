@@ -22,6 +22,7 @@ export const OWNER_SESSION_SCOPES = [
   "learning:review",
   "observations:write",
   "feedback:write",
+  "devices:read",
   "devices:manage",
 ] as const
 export type OwnerSessionScope = (typeof OWNER_SESSION_SCOPES)[number]

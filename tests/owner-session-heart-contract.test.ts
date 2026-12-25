@@ -9,10 +9,12 @@ import {
   OWNER_SESSION_REVOCATION_PATH,
   canonicalizeOwnerSessionAssertion,
   createOwnerSessionAssertion,
+  isOwnerSessionScope,
   parseOwnerSessionAssertion,
   verifyOwnerSessionAssertion,
   type OwnerSessionAssertionClaims,
 } from "../lib/owner-session-assertion.ts"
+import { SHADOWCORE_REQUESTABLE_PERMISSIONS } from "../lib/shadowcore-config.ts"
 import {
   canonicalizeShadowcoreRequest,
   callShadowcoreLearning,
@@ -95,6 +97,40 @@ test("owner session assertions are short-lived, scoped, nonce-bound and Ed25519 
   assert.equal(createOwnerSessionAssertion(assertionInput(), {
     env: { ...ENV, SHADOWCORE_SERVICE_PRIVATE_KEY: "not-a-key" },
   }), null)
+})
+
+test("devices:read can be signed into an owner assertion and unauthorized scopes stay rejected", () => {
+  const signed = createOwnerSessionAssertion(assertionInput({ scopes: ["devices:read"] }), { env: ENV })
+  assert.ok(signed)
+  assert.deepEqual(signed.claims.scopes, ["devices:read"])
+  assert.equal(isOwnerSessionScope("devices:read"), true)
+
+  const verified = verifyOwnerSessionAssertion(signed.token, {
+    publicKeyPem,
+    expectedKeyId: KEY_ID,
+    expectedNonce: NONCE,
+    requiredScope: "devices:read",
+    now: NOW,
+  })
+  assert.deepEqual(verified, signed.claims)
+  assert.equal(verifyOwnerSessionAssertion(signed.token, {
+    publicKeyPem, expectedKeyId: KEY_ID, expectedNonce: NONCE, requiredScope: "devices:manage", now: NOW,
+  }), null)
+
+  for (const unauthorized of ["devices:write", "shell:exec", "devices:read:all"]) {
+    assert.equal(createOwnerSessionAssertion(assertionInput({ scopes: [unauthorized] }), { env: ENV }), null)
+    assert.equal(createOwnerSessionAssertion(assertionInput({ scopes: ["devices:read", unauthorized] }), { env: ENV }), null)
+  }
+
+  const forgedClaims: OwnerSessionAssertionClaims = { ...signed.claims, scopes: ["devices:read", "shell:exec"] as OwnerSessionAssertionClaims["scopes"] }
+  const forgedPayload = Buffer.from(JSON.stringify(forgedClaims), "utf8").toString("base64url")
+  const forgedToken = `${forgedPayload}.${signed.token.split(".")[1]}`
+  assert.equal(parseOwnerSessionAssertion(forgedToken), null)
+  assert.equal(verifyOwnerSessionAssertion(forgedToken, {
+    publicKeyPem, expectedKeyId: KEY_ID, expectedNonce: NONCE, requiredScope: "devices:read", now: NOW,
+  }), null)
+
+  assert.ok(SHADOWCORE_REQUESTABLE_PERMISSIONS.includes("devices:read"))
 })
 
 test("privileged learning calls carry an owner assertion bound to the exact service nonce", async () => {
