@@ -147,6 +147,82 @@ test("production login trusts the Vercel production and deployment domains witho
   })
 })
 
+const V0_PREVIEW_ORIGIN = "https://white-hacker-shadowcore-unified-ai-workstation-3d7fc321984b3705.v0.build"
+const PREVIEW_PROXY_HEADERS = {
+  host: "sb-4g30mbq09dqj.vercel.run",
+  "x-forwarded-host": "sb-4g30mbq09dqj.vercel.run",
+  "x-forwarded-proto": "https",
+}
+
+test("development login accepts the proxied v0 preview origin with browser same-origin metadata", async () => {
+  await clearAdminLoginThrottle()
+  await withOriginEnv({
+    NODE_ENV: "development",
+    FX1_APP_ORIGIN: undefined,
+    FX1_APPROVED_ORIGINS: undefined,
+    VERCEL_PROJECT_PRODUCTION_URL: undefined,
+    VERCEL_BRANCH_URL: undefined,
+    VERCEL_URL: undefined,
+  }, async () => {
+    const previewLogin = await loginPost(loginRequest(V0_PREVIEW_ORIGIN, {
+      url: "https://localhost:3000/api/admin/login",
+      headers: {
+        ...PREVIEW_PROXY_HEADERS,
+        "sec-fetch-site": "same-origin",
+        referer: `${V0_PREVIEW_ORIGIN}/admin-login?next=%2F`,
+      },
+    }))
+    assert.equal(previewLogin.status, 200)
+    const body = await previewLogin.json() as { authenticated: boolean; email: string; role: string }
+    assert.equal(body.authenticated, true)
+    assert.equal(body.role, "admin")
+    const sessionCookie = findCookie(previewLogin, ADMIN_COOKIE)
+    assert.ok(sessionCookie, "session cookie is issued")
+    assert.equal(await verifyAdminSession(cookieToken(sessionCookie)), true)
+
+    await clearAdminLoginThrottle()
+    const rejectedHeaderSets: Record<string, string>[] = [
+      {},
+      { "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "same-site" },
+      { "sec-fetch-site": "none" },
+      { "sec-fetch-site": "same-origin", referer: "https://attacker.example/admin-login" },
+    ]
+    for (const headers of rejectedHeaderSets) {
+      const rejected = await loginPost(loginRequest(V0_PREVIEW_ORIGIN, {
+        url: "https://localhost:3000/api/admin/login",
+        headers: { ...PREVIEW_PROXY_HEADERS, ...headers },
+      }))
+      assert.equal(rejected.status, 403, JSON.stringify(headers))
+      assert.deepEqual(await rejected.json(), { error: "Request origin rejected." })
+      assert.equal(findCookie(rejected, ADMIN_COOKIE), undefined)
+    }
+
+    await clearAdminLoginThrottle()
+    const attackerPreview = await loginPost(loginRequest("https://attacker.example", {
+      url: "https://localhost:3000/api/admin/login",
+      headers: { ...PREVIEW_PROXY_HEADERS, "sec-fetch-site": "cross-site" },
+    }))
+    assert.equal(attackerPreview.status, 403)
+  })
+})
+
+test("production login never accepts the v0 preview origin even with same-origin fetch metadata", async () => {
+  await clearAdminLoginThrottle()
+  await withOriginEnv(EXPLICIT_PRODUCTION_ENV, async () => {
+    const rejected = await loginPost(loginRequest(V0_PREVIEW_ORIGIN, {
+      url: "https://localhost:3000/api/admin/login",
+      headers: {
+        ...PREVIEW_PROXY_HEADERS,
+        "sec-fetch-site": "same-origin",
+        referer: `${V0_PREVIEW_ORIGIN}/admin-login?next=%2F`,
+      },
+    }))
+    assert.equal(rejected.status, 403)
+    assert.equal(findCookie(rejected, ADMIN_COOKIE), undefined)
+  })
+})
+
 test("approved origins are accepted while insecure, wildcard and lookalike origins are rejected", async () => {
   await clearAdminLoginThrottle()
   await withOriginEnv({

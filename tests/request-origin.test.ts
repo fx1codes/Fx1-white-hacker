@@ -191,3 +191,112 @@ test("production fails closed when no trusted origin is configured", () => {
     assert.equal(isTrustedRequestOrigin(request("POST", CANONICAL, { url: `${CANONICAL}/api/admin/login` })), false)
   })
 })
+
+const V0_PREVIEW_ORIGIN = "https://white-hacker-shadowcore-unified-ai-workstation-3d7fc321984b3705.v0.build"
+
+function previewProxyRequest(origin: string | null, headers: Record<string, string> = {}) {
+  return request("POST", origin, {
+    url: "https://localhost:3000/api/admin/login",
+    headers: {
+      host: "sb-4g30mbq09dqj.vercel.run",
+      "x-forwarded-host": "sb-4g30mbq09dqj.vercel.run",
+      "x-forwarded-proto": "https",
+      ...headers,
+    },
+  })
+}
+
+test("development accepts browser-verified same-origin requests from a proxied preview origin", () => {
+  withEnv({ NODE_ENV: "development" }, () => {
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest(V0_PREVIEW_ORIGIN, {
+        "sec-fetch-site": "same-origin",
+        referer: `${V0_PREVIEW_ORIGIN}/admin-login?next=%2F`,
+      })),
+      true,
+      "v0 preview login request behind the proxy",
+    )
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest(V0_PREVIEW_ORIGIN, { "sec-fetch-site": "same-origin" })),
+      true,
+      "browser may omit Referer",
+    )
+  })
+})
+
+test("development preview trust requires the browser-controlled same-origin signal and matching origin", () => {
+  withEnv({ NODE_ENV: "development" }, () => {
+    for (const origin of [V0_PREVIEW_ORIGIN, "https://attacker.example", "https://evil-project-123.v0.build"]) {
+      assert.equal(isTrustedRequestOrigin(previewProxyRequest(origin)), false, `${origin} without fetch metadata`)
+      assert.equal(
+        isTrustedRequestOrigin(previewProxyRequest(origin, { "sec-fetch-site": "cross-site" })),
+        false,
+        `${origin} cross-site`,
+      )
+      assert.equal(
+        isTrustedRequestOrigin(previewProxyRequest(origin, { "sec-fetch-site": "same-site" })),
+        false,
+        `${origin} same-site sibling`,
+      )
+      assert.equal(
+        isTrustedRequestOrigin(previewProxyRequest(origin, { "sec-fetch-site": "none" })),
+        false,
+        `${origin} fetch metadata none`,
+      )
+    }
+
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest(V0_PREVIEW_ORIGIN, {
+        "sec-fetch-site": "same-origin",
+        referer: "https://attacker.example/admin-login",
+      })),
+      false,
+      "referer from another origin cannot claim same-origin",
+    )
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest(V0_PREVIEW_ORIGIN, {
+        "sec-fetch-site": "same-origin",
+        referer: "not a url",
+      })),
+      false,
+      "malformed referer is rejected",
+    )
+    assert.equal(isTrustedRequestOrigin(previewProxyRequest(null, { "sec-fetch-site": "same-origin" })), false)
+    assert.equal(isTrustedRequestOrigin(previewProxyRequest("null", { "sec-fetch-site": "same-origin" })), false)
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest("https://attacker.example", {
+        "x-forwarded-host": V0_PREVIEW_ORIGIN,
+      })),
+      false,
+      "forwarded host headers are not a trust signal",
+    )
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest("https://attacker.example", {
+        "sec-fetch-site": "cross-site",
+        "x-forwarded-host": V0_PREVIEW_ORIGIN,
+        referer: `${V0_PREVIEW_ORIGIN}/admin-login`,
+      })),
+      false,
+      "forwarded host and referer cannot outvote a cross-site browser verdict",
+    )
+    assert.equal(
+      isTrustedRequestOrigin(previewProxyRequest(`https://user:pass@${new URL(V0_PREVIEW_ORIGIN).host}`, {
+        "sec-fetch-site": "same-origin",
+      })),
+      false,
+      "credentials in origin are rejected",
+    )
+  })
+})
+
+test("production never accepts the preview same-origin bypass", () => {
+  withEnv({ NODE_ENV: "production" }, () => {
+    const headerSets: Record<string, string>[] = [
+      { "sec-fetch-site": "same-origin", referer: `${V0_PREVIEW_ORIGIN}/admin-login` },
+      { "sec-fetch-site": "same-origin" },
+    ]
+    for (const headers of headerSets) {
+      assert.equal(isTrustedRequestOrigin(previewProxyRequest(V0_PREVIEW_ORIGIN, headers)), false)
+    }
+  })
+})

@@ -120,6 +120,8 @@ Administrator login, session renewal, logout, session administration, learning r
 
 Production accepts only well-formed HTTPS origins. Wildcards, `Origin: null`, malformed origins, client-supplied `Host` / `X-Forwarded-*` headers and requests without an `Origin` header for state-changing methods are rejected. Local development and tests keep exact same-origin matching.
 
+On a development server that runs behind a TLS-terminating preview proxy (such as the v0 preview, where the browser origin is the public `*.v0.build` hostname while the dev server sees an internal request URL), a state-changing request is also accepted when the browser marks it `Sec-Fetch-Site: same-origin` and its `Referer`, if present, has the same origin as `Origin`. Those headers are browser-controlled forbidden headers that cross-site pages cannot set, so this covers only the app's own pages. The rule is compiled out of production behavior: a production build never accepts an origin that is not on the allowlist.
+
 ## SHADOWCORE service and learning integration
 
 The optional server-side SHADOWCORE status route uses the existing B0.1 Ed25519 service identity. Configure these variables only in the WHITE HACKER server runtime (for local development, the ignored `.env.local` file):

@@ -106,6 +106,24 @@ export type OriginCheckOptions = {
   allowFetchSiteFallback?: boolean
 }
 
+function refererMatchesOrigin(request: Request, origin: string): boolean {
+  const rawReferer = request.headers.get("referer")
+  if (rawReferer === null || rawReferer.trim() === "") return true
+  try {
+    return new URL(rawReferer.trim()).origin === origin
+  } catch {
+    return false
+  }
+}
+
+// `Sec-Fetch-Site` is a forbidden header: web content cannot set it, and browsers report
+// `same-origin` only when the request was issued by a page on the exact same origin as the
+// target. Combined with the browser-set `Origin` header this proves the request came from a
+// page this app served, which is the only thing the CSRF origin check needs to establish.
+function isBrowserSameOriginRequest(request: Request, origin: string): boolean {
+  return request.headers.get("sec-fetch-site") === "same-origin" && refererMatchesOrigin(request, origin)
+}
+
 export function isTrustedRequestOrigin(request: Request, options: OriginCheckOptions = {}): boolean {
   const env = process.env
   const rawOrigin = request.headers.get("origin")
@@ -123,10 +141,13 @@ export function isTrustedRequestOrigin(request: Request, options: OriginCheckOpt
   const { trusted } = trustedOriginConfig(env)
   if (trusted.includes(origin)) return true
 
-  // Local development and unit tests keep exact same-origin matching. Production never
-  // derives trust from request.url because proxies may reconstruct it from internal hosts.
+  // Local development and unit tests keep exact same-origin matching. Development servers that
+  // sit behind a TLS-terminating preview proxy (such as the v0 preview) receive the public preview
+  // hostname in `Origin` while request.url is rewritten to an internal target, so the two can never
+  // match; the browser's own same-origin verdict covers exactly that case. Production never derives
+  // trust from request.url or request metadata for an origin that is not on the allowlist.
   if (env.NODE_ENV !== "production") {
-    return origin === requestUrlOrigin(request)
+    return origin === requestUrlOrigin(request) || isBrowserSameOriginRequest(request, origin)
   }
   return false
 }
