@@ -74,8 +74,10 @@ test("scrypt verifiers use unique salts and legacy password configuration remain
 test("legacy plaintext password path cannot be enabled in production", async () => {
   const originalNodeEnv = process.env.NODE_ENV
   const savedHash = process.env.FX1_ADMIN_PASSWORD_HASH
+  const savedOrigin = process.env.FX1_APP_ORIGIN
   try {
     Reflect.set(process.env, "NODE_ENV", "production")
+    process.env.FX1_APP_ORIGIN = "https://fx1.example"
     delete process.env.FX1_ADMIN_PASSWORD_HASH
     process.env.FX1_ADMIN_PASSWORD = testPassword
     assert.equal(authenticateAdmin("fx1faucet@gmail.com", testPassword), false)
@@ -93,6 +95,8 @@ test("legacy plaintext password path cannot be enabled in production", async () 
   } finally {
     process.env.FX1_ADMIN_PASSWORD_HASH = savedHash
     delete process.env.FX1_ADMIN_PASSWORD
+    if (savedOrigin === undefined) delete process.env.FX1_APP_ORIGIN
+    else process.env.FX1_APP_ORIGIN = savedOrigin
     if (originalNodeEnv === undefined) Reflect.deleteProperty(process.env, "NODE_ENV")
     else Reflect.set(process.env, "NODE_ENV", originalNodeEnv)
   }

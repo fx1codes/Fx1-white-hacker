@@ -15,6 +15,7 @@ import {
   type AdminSessionOptions,
 } from "../../../../lib/admin-session.ts"
 import { describeUserAgent } from "../../../../lib/user-agent-label.ts"
+import { isTrustedRequestOrigin, originDiagnostic } from "../../../../lib/request-origin.ts"
 
 function auditLogin(outcome: "success" | "rejected" | "rate_limited" | "unavailable") {
   console.info(JSON.stringify({
@@ -27,12 +28,6 @@ function auditLogin(outcome: "success" | "rejected" | "rate_limited" | "unavaila
 
 function jsonResponse(body: object, status: number) {
   return NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } })
-}
-
-function sameOrigin(request: NextRequest) {
-  const origin = request.headers.get("origin")
-  if (!origin) return false
-  try { return new URL(origin).origin === new URL(request.url).origin } catch { return false }
 }
 
 function cookieOptions(maxAge: number) {
@@ -55,7 +50,14 @@ async function record(email: string | null, action: string, outcome: string, det
 
 export async function POST(request: NextRequest) {
   const userAgent = request.headers.get("user-agent")
-  if (!sameOrigin(request)) {
+  if (!isTrustedRequestOrigin(request)) {
+    console.info(JSON.stringify({
+      event: "admin_auth_origin",
+      action: "login",
+      outcome: "rejected",
+      timestamp: new Date().toISOString(),
+      ...originDiagnostic(request),
+    }))
     auditLogin("rejected")
     await record(null, "login", "origin_rejected")
     return jsonResponse({ error: "Request origin rejected." }, 403)

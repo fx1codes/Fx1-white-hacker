@@ -16,6 +16,16 @@ Both adapters store only a SHA-256 hash of each random session ID and of each re
 
 Missing or too-short values fail closed: `isAdminAuthConfigured()` is false and sign-in answers `503`.
 
+## Browser mutation origin validation
+
+All administrator and same-origin API mutations validate the `Origin` header against the trusted allowlist in `lib/request-origin.ts`:
+
+- **Production**: trusted origins are the canonical `FX1_APP_ORIGIN` (or the Vercel platform `VERCEL_PROJECT_PRODUCTION_URL` when unset), optional comma-separated `FX1_APPROVED_ORIGINS`, and the platform-provided `VERCEL_BRANCH_URL` / `VERCEL_URL` deployment hostnames. Only HTTPS origins are accepted; wildcards, `Origin: null`, malformed values, plain HTTP and client-supplied `Host` / `X-Forwarded-*` headers are never trusted.
+- **State-changing methods** (`POST`, `PUT`, `PATCH`, `DELETE`) always require a valid `Origin` header. The `Sec-Fetch-Site: same-origin` fallback remains limited to safe `GET` / `HEAD` requests.
+- **Local development and tests** additionally accept an `Origin` that exactly matches the request URL origin.
+
+The request URL is never used as a trust source in production because Next.js reconstructs it from proxy headers and the server/router hostname, which can differ from the browser-visible canonical origin.
+
 ## Remembered devices and renewal
 
 - Sign-in can opt in to "Remember this device for 30 days". A random token (`fx1_owner_device` cookie, HTTP-only, `SameSite=Strict`) is stored as a SHA-256 hash with its label, user agent and expiry.

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const ENGINE_BASE_URL = "http://127.0.0.1:8765/api/v1/email-security"
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -27,17 +28,7 @@ function isAllowedPath(method: string, path: string[]): boolean {
 }
 
 async function proxy(request: NextRequest, context: RouteContext) {
-  const origin = request.headers.get("origin")
-  const fetchSite = request.headers.get("sec-fetch-site")
-  let validOrigin = false
-  if (origin) {
-    try {
-      validOrigin = new URL(origin).origin === request.nextUrl.origin
-    } catch {
-      validOrigin = false
-    }
-  }
-  if ((!origin && fetchSite !== "same-origin") || (origin && !validOrigin)) {
+  if (!isTrustedRequestOrigin(request)) {
     return NextResponse.json({ detail: "Same-origin requests only." }, { status: 403 })
   }
 

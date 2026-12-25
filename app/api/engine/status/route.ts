@@ -1,18 +1,11 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const ENGINE_HEALTH_URL = "http://127.0.0.1:8765/api/v1/health"
 
 function isSameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin")
-  if (origin) {
-    try {
-      return new URL(origin).origin === request.nextUrl.origin
-    } catch {
-      return false
-    }
-  }
-  return request.headers.get("sec-fetch-site") === "same-origin"
+  return isTrustedRequestOrigin(request)
 }
 
 export async function GET(request: NextRequest) {

@@ -15,14 +15,9 @@ import {
   revokeOtherAdminSessions,
 } from "../../../../lib/admin-auth-store.ts"
 import { propagateShadowcoreRevocations, recordOwnerSessionRevocation } from "../../../../lib/shadowcore-revocations.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const noStore = { "Cache-Control": "no-store" }
-
-function sameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin")
-  if (!origin) return request.headers.get("sec-fetch-site") === "same-origin"
-  try { return new URL(origin).origin === request.nextUrl.origin } catch { return false }
-}
 
 async function snapshot(ownerEmail: string) {
   const nowSeconds = Math.floor(Date.now() / 1000)
@@ -66,7 +61,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  if (!sameOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
+  if (!isTrustedRequestOrigin(request) || !(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: noStore })
   }
   let body: Record<string, unknown>

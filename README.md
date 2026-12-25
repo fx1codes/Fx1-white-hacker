@@ -110,6 +110,16 @@ Do not commit `.env.local` or share its contents. The checked-in `.env.example` 
 
 Start the local frontend with `pnpm dev`, then open `http://localhost:3000/admin-login`. Production credentials must be configured in the hosting provider's server-side environment and have not been verified by this repository.
 
+### Origin validation for browser mutations
+
+Administrator login, session renewal, logout, session administration, learning review and the other same-origin API routes validate the browser `Origin` header against a trusted allowlist instead of the request URL reconstructed by the hosting proxy. The trusted production origins are:
+
+- `FX1_APP_ORIGIN` — the canonical public HTTPS origin (recommended, for example `https://fx1-white-hacker.vercel.app`). On Vercel, `VERCEL_PROJECT_PRODUCTION_URL` is used automatically when this is unset.
+- `FX1_APPROVED_ORIGINS` — optional comma-separated extra HTTPS origins explicitly approved for browser mutations.
+- Vercel platform-provided deployment hostnames (`VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`, `VERCEL_URL`).
+
+Production accepts only well-formed HTTPS origins. Wildcards, `Origin: null`, malformed origins, client-supplied `Host` / `X-Forwarded-*` headers and requests without an `Origin` header for state-changing methods are rejected. Local development and tests keep exact same-origin matching.
+
 ## SHADOWCORE service and learning integration
 
 The optional server-side SHADOWCORE status route uses the existing B0.1 Ed25519 service identity. Configure these variables only in the WHITE HACKER server runtime (for local development, the ignored `.env.local` file):

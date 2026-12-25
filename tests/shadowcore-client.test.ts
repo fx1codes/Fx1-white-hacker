@@ -41,6 +41,11 @@ const ENV_NAMES = [
   "FX1_ACCOUNT_ID",
   "FX1_DEVICE_ID",
   "FX1_DEVICE_TOKEN",
+  "FX1_APP_ORIGIN",
+  "FX1_APPROVED_ORIGINS",
+  "VERCEL_PROJECT_PRODUCTION_URL",
+  "VERCEL_BRANCH_URL",
+  "VERCEL_URL",
   "OPENAI_API_KEY",
 ] as const
 const originalEnv = new Map(ENV_NAMES.map((name) => [name, process.env[name]]))
@@ -58,6 +63,11 @@ function testEnvironment(): TestEnvironment {
 
 function configureRouteEnvironment(): void {
   Reflect.set(process.env, "NODE_ENV", "production")
+  process.env.FX1_APP_ORIGIN = "https://white-hacker.example.test"
+  delete process.env.FX1_APPROVED_ORIGINS
+  delete process.env.VERCEL_PROJECT_PRODUCTION_URL
+  delete process.env.VERCEL_BRANCH_URL
+  delete process.env.VERCEL_URL
   process.env.SHADOWCORE_ORIGIN = SERVICE_ORIGIN
   process.env.SHADOWCORE_SERVICE_KEY_ID = SERVICE_KEY_ID
   process.env.SHADOWCORE_SERVICE_PRIVATE_KEY = privateKeyPem

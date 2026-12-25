@@ -1,19 +1,12 @@
 import { NextRequest, NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
 import { fetchShadowcoreStatus, type ShadowcoreStatus } from "../../../../lib/shadowcore-client.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const noStore = { "Cache-Control": "no-store" }
 
 function isSameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin")
-  if (origin) {
-    try {
-      return new URL(origin).origin === request.nextUrl.origin
-    } catch {
-      return false
-    }
-  }
-  return request.headers.get("sec-fetch-site") === "same-origin"
+  return isTrustedRequestOrigin(request)
 }
 
 function resultStatus(state: ShadowcoreStatus["state"]): number {
