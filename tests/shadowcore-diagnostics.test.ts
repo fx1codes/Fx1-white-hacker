@@ -56,6 +56,21 @@ test("diagnostics verify the signed channel and learning storage", async () => {
     if (url.pathname.endsWith("/status")) {
       return Response.json({ serviceId: "white-hacker", status: "available", checkedAt: new Date(now - 2_000).toISOString() })
     }
+    if (url.pathname.endsWith("/capabilities")) {
+      return Response.json({
+        apiVersion: "v1",
+        engine: "SHADOWCORE",
+        capabilities: {
+          conversation: { endpoint: "/api/integrations/white-hacker/v1/brain/query", streaming: false },
+          reasoning: ["provider-routing", "deterministic-fallback", "structured-response"],
+          providers: ["gemini", "deterministic"],
+          memory: ["account-scoped-approved-knowledge"],
+          cancellation: "client-disconnect",
+          execution: "recommendations-only; no remote tool execution",
+        },
+        unavailable: ["vision-api", "audio-api"],
+      })
+    }
     return new Response(null, { status: 404 })
   }
   const result = await diagnoseShadowcore({ env: configuredEnv(), fetcher, now: () => now })
@@ -66,7 +81,19 @@ test("diagnostics verify the signed channel and learning storage", async () => {
   assert.equal(result.status.state, "verified")
   assert.equal(result.learning.state, "verified")
   assert.equal(result.learning.storage, "ready")
-  assert.deepEqual(calls.map((path) => path.split("/").at(-1)), ["verify", "status", "status"])
+  assert.deepEqual(calls.map((path) => path.split("/").at(-1)), ["verify", "status", "status", "capabilities"])
+  assert.equal(result.capabilities.state, "verified")
+  assert.equal(result.capabilities.engine, "SHADOWCORE")
+  assert.equal(result.capabilities.apiVersion, "v1")
+  assert.equal(result.capabilities.conversation?.streaming, false)
+  assert.deepEqual(result.capabilities.providers, ["gemini", "deterministic"])
+  assert.deepEqual(result.capabilities.unavailable, ["vision-api", "audio-api"])
+  assert.equal(result.publicKeyFingerprint?.startsWith("sha256:"), true)
+  assert.equal(JSON.stringify(result).includes(privateKeyPem), false)
+  assert.equal(result.configurationChecks.find((check) => check.field === "privateKey")?.valid, true)
+  assert.equal(result.configurationChecks.find((check) => check.field === "deviceId")?.present, false)
+  assert.deepEqual(result.permissionCoverage.granted, ["service:verify", "service:status:read"])
+  assert.equal(result.permissionCoverage.missing?.includes("brain:query"), true)
 })
 
 test("diagnostics never report verified when the service rejects or omits status", async () => {

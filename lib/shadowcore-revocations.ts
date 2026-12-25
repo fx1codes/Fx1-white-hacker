@@ -134,6 +134,9 @@ function classifyRevocationResponse(result: ShadowcoreEndpointResult, attempts: 
       // so it is delivered automatically once the endpoint becomes available.
       return { status: "pending", error: "endpoint_not_found" }
     case "authentication_failed":
+      // Service key rotation or a temporary credential mismatch: keep the revocation queued
+      // so delivery succeeds once the signed service identity is valid again.
+      return transientOutcome("authentication_failed", attempts)
     case "permission_denied":
     case "invalid_request":
     case "protocol_error":
@@ -152,6 +155,36 @@ function transientOutcome(reason: string, attempts: number): AttemptOutcome {
   return attempts + 1 >= MAX_TRANSIENT_ATTEMPTS
     ? { status: "failed", error: `${reason}_retry_exhausted` }
     : { status: "pending", error: reason }
+}
+
+export type ShadowcoreRevocationStatus = {
+  id: string
+  subjectType: ShadowcoreRevocationRecord["subjectType"]
+  status: ShadowcoreRevocationRecord["status"]
+  attempts: number
+  lastAttemptAt: string | null
+  lastError: string | null
+  revokedAt: string
+  deliveredAt: string | null
+}
+
+/** Per-record delivery status without session references, device IDs or account IDs. */
+export async function listShadowcoreRevocationStatuses(limit = 50): Promise<ShadowcoreRevocationStatus[]> {
+  try {
+    const records = await listShadowcoreRevocations(limit)
+    return records.map((record) => ({
+      id: record.id,
+      subjectType: record.subjectType,
+      status: record.status,
+      attempts: record.attempts,
+      lastAttemptAt: record.lastAttemptAt,
+      lastError: record.lastError,
+      revokedAt: record.revokedAt,
+      deliveredAt: record.deliveredAt,
+    }))
+  } catch {
+    return []
+  }
 }
 
 export async function summarizeShadowcoreRevocations(limit = 200): Promise<RevocationSummary> {

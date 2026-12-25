@@ -38,12 +38,49 @@ FX1-SERVICE-REQUEST-V1 | white-hacker | keyId | METHOD | originalUrl | unixTimes
 
 Each request uses a fresh nonce and a 3-second deadline. Redirects are rejected.
 
+## Configuration workflow
+
+`Settings & integrations` → **Activation checklist** validates every field against the contract before use and reports the exact issue for any invalid or missing value (for example a non-UUID `FX1_DEVICE_ID`, a device token outside 43-128 `[A-Za-z0-9_-]` characters, or an HTTP origin in production). It never returns, logs or bundles secret values.
+
+1. Generate the Ed25519 signing key locally: `pnpm shadowcore:keygen [keyId]`. Copy `SHADOWCORE_SERVICE_PRIVATE_KEY` only into server-side storage and give the printed public key to a SHADOWCORE administrator.
+2. Provision the public key in SHADOWCORE: `POST /api/settings/service-integrations/white-hacker/keys` as a SHADOWCORE administrator with `{ keyId, publicKeyPem, expiresAt }` (expiry at most 365 days). SHADOWCORE grants the service permissions when the key is created.
+3. Set `SHADOWCORE_ORIGIN` and `SHADOWCORE_SERVICE_KEY_ID` (and `SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV=true` only for loopback development).
+4. Enroll this deployment as an FX1 device through its FX1 account owner in SHADOWCORE and set `FX1_DEVICE_ID`, `FX1_DEVICE_TOKEN` and (optionally) `FX1_ACCOUNT_ID`. Service-initiated enrollment is denied by SHADOWCORE (HTTP 403).
+5. Run a probe. HEART service validation, service status and MIND learning storage must each verify. BRAIN readiness is reported from the `/capabilities` declaration and additionally requires the FX1 device credential.
+
+Configuration values come from one of two server-side sources:
+
+- **Environment variables** (`SHADOWCORE_*`, `FX1_DEVICE_*`, `FX1_ACCOUNT_ID`, `FX1_ENGINE_URL`, `FX1_LOCAL_API_TOKEN`). Always authoritative.
+- **Encrypted portal store** (`POST /api/shadowcore/config`, `fx1_shadowcore_config`): fills only fields the environment leaves empty. Values are encrypted with AES-256-GCM using an HKDF-SHA256 key derived from `FX1_SESSION_SECRET`; the API returns only per-field presence/validity and the public key for provisioning. `DELETE /api/shadowcore/config` clears the stored values. Every save and clear is written to the audit log (field names only).
+
+If `FX1_SESSION_SECRET` is absent the portal store is disabled and the checklist says so; environment configuration still works.
+
+## Revocation delivery
+
+Revocations are written locally first (`fx1_shadowcore_revocations`), deduplicated by idempotency key, and delivered only to the documented SHADOWCORE owner-session revocation endpoint. A record becomes `delivered` only after a 2xx confirmation; transient failures and `404` (endpoint not deployed) keep it `pending` and retryable; `401` stays pending so a key rotation does not strand it. SHADOWCORE `5be026f` does not expose that endpoint, so owner-session and remembered-device records remain queued. `/learning/devices/revoke` targets devices enrolled in the SHADOWCORE FX1 account and is not used for WHITE HACKER local devices.
+
+## Local Python engine
+
+The engine (`python -m engine`) binds to `127.0.0.1:8765` and is optional — nothing in the SHADOWCORE channel depends on it. `/api/engine/status` performs the bearer-authenticated health check against `FX1_ENGINE_URL` (default `http://127.0.0.1:8765`, HTTPS for an external runtime) using `FX1_LOCAL_API_TOKEN`, both of which may also be stored in the encrypted portal store. Failures return a diagnosis code instead of a bare "unavailable":
+
+| Code | Meaning |
+| --- | --- |
+| `engine_token_missing` | `FX1_LOCAL_API_TOKEN` is not configured. |
+| `engine_token_invalid` | The token is a placeholder or fails the format check. |
+| `engine_url_invalid` | `FX1_ENGINE_URL` is not an HTTPS origin or loopback HTTP origin. |
+| `external_runtime_required` | The configured origin is loopback but the app is running on Vercel, which cannot host the process. |
+| `engine_auth_rejected` | The engine rejected the configured bearer token. |
+| `engine_unreachable` | Two connection attempts failed. |
+
+The engine is never simulated as available, and no unauthenticated execution endpoint is exposed.
+
 ## Endpoints used by WHITE HACKER
 
 | Method | Path | Permission | Used for |
 | --- | --- | --- | --- |
 | GET | `/api/integrations/white-hacker/v1/auth/verify` | `service:verify` | HEART validation of the service identity and granted permissions. |
 | GET | `/api/integrations/white-hacker/v1/status` | `service:status:read` | Availability + freshness-checked timestamp (90 s window). |
+| GET | `/api/integrations/white-hacker/v1/capabilities` | `service:status:read` | Declared shared-engine capabilities and explicitly unavailable modules. A declaration, not a provider live probe. |
 | GET | `/api/integrations/white-hacker/v1/learning/status` | `service:status:read` | Governed MIND learning storage state. |
 | POST | `/api/integrations/white-hacker/v1/brain/query` | `brain:query` | AI workstation answers (requires device credential). SHADOWCORE signs Brain responses as a single JSON document; WHITE HACKER does not claim streaming. Cancelling in the UI aborts the browser request and stops waiting; it does not recall an already accepted upstream call. |
 | POST | `/api/integrations/white-hacker/v1/learning/read` | `learning:read` | Approved knowledge snapshot (requires device credential). |
@@ -70,6 +107,10 @@ Each request uses a fresh nonce and a 3-second deadline. Redirects are rejected.
 - HEART verification result, permissions and key match
 - service status + timestamp
 - learning storage state
+- declared capabilities (`/capabilities`) and the modules SHADOWCORE marks unavailable
+- requested-versus-granted owner permission coverage
+- per-field configuration checks for every environment variable and portal value
+- per-record revocation delivery status (`revocationRecords`) with attempt count and last error
 - signature timing and total round trip
 - probe history persisted in `fx1_shadowcore_probes`, with last verified and last non-verified probe
 

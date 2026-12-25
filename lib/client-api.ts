@@ -20,9 +20,12 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   })
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    const message = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string"
-      ? payload.error
-      : `Request failed (HTTP ${response.status}).`
+    const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null
+    const message = typeof record?.error === "string"
+      ? record.error
+      : typeof record?.detail === "string"
+        ? record.detail
+        : `Request failed (HTTP ${response.status}).`
     throw new ApiError(message, response.status)
   }
   return payload as T

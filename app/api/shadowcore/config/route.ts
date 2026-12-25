@@ -1,0 +1,178 @@
+import { NextRequest, NextResponse } from "next/server.js"
+import { json, readJsonObject, requireOwner, isSameOrigin } from "../../../../lib/api-helpers.ts"
+import { describeOwnerIdentityMapping } from "../../../../lib/fx1-account.ts"
+import {
+  SHADOWCORE_ACTIVATION_STEPS,
+  SHADOWCORE_CONFIG_FIELDS,
+  SHADOWCORE_REQUESTABLE_PERMISSIONS,
+  SHADOWCORE_MANDATORY_PERMISSIONS,
+  evaluateShadowcoreConfig,
+  pickPortalShadowcoreValues,
+  type ShadowcoreConfigEnvironment,
+  type ShadowcorePortalValues,
+} from "../../../../lib/shadowcore-config.ts"
+import {
+  deletePortalShadowcoreConfig,
+  readPortalShadowcoreConfig,
+  writePortalShadowcoreConfig,
+} from "../../../../lib/shadowcore-config-store.ts"
+import { recordAuditEvent } from "../../../../lib/workstation-store.ts"
+
+const noStore = { "Cache-Control": "no-store" }
+const MAX_CONFIG_BODY_BYTES = 24_576
+const STRING_FIELDS = ["origin", "keyId", "privateKey", "deviceId", "deviceToken", "accountId", "engineUrl", "localEngineToken"] as const
+type StringField = (typeof STRING_FIELDS)[number]
+
+type PortalSnapshot = Awaited<ReturnType<typeof readPortalShadowcoreConfig>>
+
+function buildReport(env: ShadowcoreConfigEnvironment, portal: PortalSnapshot) {
+  const evaluation = evaluateShadowcoreConfig(env, portal.values ?? {})
+  return {
+    checks: evaluation.checks,
+    missing: evaluation.missing,
+    invalid: evaluation.invalid,
+    serviceChannel: evaluation.serviceChannel,
+    deviceCredential: evaluation.deviceCredential,
+    publicKeyPem: evaluation.publicKeyPem,
+    publicKeyFingerprint: evaluation.publicKeyFingerprint,
+    requestedPermissions: evaluation.resolved.requestedPermissions,
+    requestablePermissions: [...SHADOWCORE_REQUESTABLE_PERMISSIONS],
+    mandatoryPermissions: [...SHADOWCORE_MANDATORY_PERMISSIONS],
+    ownerIdentity: describeOwnerIdentityMapping(),
+    activationSteps: [...SHADOWCORE_ACTIVATION_STEPS],
+    portalStore: {
+      available: portal.available,
+      configured: portal.configured,
+      reason: portal.reason,
+      updatedAt: portal.updatedAt,
+      updatedBy: portal.updatedBy,
+    },
+  }
+}
+
+async function recordConfigAudit(actor: string, action: string, outcome: string, detail: Record<string, unknown>) {
+  try {
+    await recordAuditEvent({ actor, category: "shadowcore", action, target: "configuration", outcome, detail })
+  } catch {
+    // The configuration change already succeeded; audit persistence is best-effort here.
+  }
+}
+
+export async function GET(request: NextRequest) {
+  if (!isSameOrigin(request)) return json({ error: "Same-origin requests only." }, 403)
+  const auth = await requireOwner(request)
+  if (!auth.ok) return auth.response
+  const portal = await readPortalShadowcoreConfig()
+  return NextResponse.json(buildReport(process.env, portal), { headers: noStore })
+}
+
+export async function POST(request: NextRequest) {
+  if (!isSameOrigin(request)) return json({ error: "Same-origin requests only." }, 403)
+  const auth = await requireOwner(request)
+  if (!auth.ok) return auth.response
+
+  const parsed = await readJsonObject(request, MAX_CONFIG_BODY_BYTES)
+  if (!parsed.ok) return parsed.response
+  const body = parsed.value
+
+  if (body.clear === true) {
+    const cleared = await deletePortalShadowcoreConfig()
+    if (!cleared.ok) {
+      return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
+    }
+    await recordConfigAudit(auth.owner.email, "configuration_cleared", "success", { scope: "portal" })
+    return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
+  }
+
+  const existing = await readPortalShadowcoreConfig()
+  if (!existing.available) {
+    return json({
+      error: existing.reason === "session_secret_missing"
+        ? "FX1_SESSION_SECRET is not configured, so portal-saved credentials cannot be encrypted."
+        : "The portal configuration store is unavailable.",
+      reason: existing.reason,
+    }, 503)
+  }
+
+  // Reject malformed field types up front; unknown keys are ignored by the allowlist.
+  const candidate: ShadowcorePortalValues = { ...(existing.values ?? {}) }
+  const changedFields: string[] = []
+  for (const field of STRING_FIELDS) {
+    const raw = body[field]
+    if (raw === undefined) continue
+    if (typeof raw !== "string") return json({ error: `Field ${field} must be a string.` }, 400)
+    const value = raw.trim()
+    if (!value) continue // empty secret input means "keep the stored value"
+    candidate[field as StringField] = value
+    changedFields.push(field)
+  }
+  if (body.allowInsecureLocalDev !== undefined) {
+    if (typeof body.allowInsecureLocalDev !== "boolean") {
+      return json({ error: "Field allowInsecureLocalDev must be a boolean." }, 400)
+    }
+    candidate.allowInsecureLocalDev = body.allowInsecureLocalDev
+    changedFields.push("allowInsecureLocalDev")
+  }
+  if (body.requestedPermissions !== undefined) {
+    const permissions = pickPortalShadowcoreValues({ requestedPermissions: body.requestedPermissions }).requestedPermissions
+    if (!Array.isArray(body.requestedPermissions)) {
+      return json({ error: "Field requestedPermissions must be an array of permission names." }, 400)
+    }
+    candidate.requestedPermissions = permissions ?? []
+    changedFields.push("requestedPermissions")
+  }
+  if (body.clearFields !== undefined) {
+    if (!Array.isArray(body.clearFields) || !body.clearFields.every((item) => typeof item === "string")) {
+      return json({ error: "Field clearFields must be an array of field names." }, 400)
+    }
+    for (const field of body.clearFields) {
+      if (!(STRING_FIELDS as readonly string[]).includes(field)) continue
+      delete candidate[field as StringField]
+      changedFields.push(`clear:${field}`)
+    }
+  }
+
+  // Validate the portal candidate in isolation (environment values are authoritative and not re-saved).
+  const isolatedEnv: ShadowcoreConfigEnvironment = { NODE_ENV: process.env.NODE_ENV }
+  const isolated = evaluateShadowcoreConfig(isolatedEnv, candidate)
+  if (isolated.invalid.length > 0) {
+    return json({
+      error: "The SHADOWCORE configuration is invalid.",
+      fields: isolated.checks
+        .filter((check) => check.present && !check.valid)
+        .map((check) => ({ field: check.field, envName: check.envName, issue: check.issue })),
+    }, 400)
+  }
+
+  const saved = await writePortalShadowcoreConfig(candidate, auth.owner.email)
+  if (!saved.ok) {
+    return json({
+      error: saved.reason === "session_secret_missing"
+        ? "FX1_SESSION_SECRET is not configured, so portal-saved credentials cannot be encrypted."
+        : "The portal configuration store is unavailable.",
+      reason: saved.reason,
+    }, 503)
+  }
+
+  await recordConfigAudit(auth.owner.email, "configuration_saved", "success", {
+    fields: changedFields,
+    envNames: changedFields
+      .filter((field) => !field.startsWith("clear:") && field !== "requestedPermissions")
+      .map((field) => SHADOWCORE_CONFIG_FIELDS.find((spec) => spec.field === field)?.envName)
+      .filter(Boolean),
+  })
+
+  return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
+}
+
+export async function DELETE(request: NextRequest) {
+  if (!isSameOrigin(request)) return json({ error: "Same-origin requests only." }, 403)
+  const auth = await requireOwner(request)
+  if (!auth.ok) return auth.response
+  const cleared = await deletePortalShadowcoreConfig()
+  if (!cleared.ok) {
+    return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
+  }
+  await recordConfigAudit(auth.owner.email, "configuration_cleared", "success", { scope: "portal" })
+  return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
+}
