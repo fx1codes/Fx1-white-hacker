@@ -50,19 +50,36 @@ const OTHER_OWNER_DEVICE = {
 
 const ACCEPTED: CommandCentreCommandResult = {
   state: "accepted",
+  version: "FX1-COMMAND-CENTRE-V1",
+  commandId: COMMAND_ID,
   command: "verify-device",
+  outcome: "verified",
   verified: true,
+  reason: "Workstation matches the active owner grant.",
+  checkedAt: "2026-12-26T10:05:00.000Z",
   verification: {
     shadowcoreHeartAuthorization: "authorized",
-    deviceCredentialVerification: "verified",
+    deploymentCredentialVerification: "verified",
+    targetDeviceVerification: "verified",
     physicalConnectivity: "not_verified",
   },
+}
+
+const TARGET_REJECTED: CommandCentreCommandResult = {
+  state: "target_rejected",
+  version: "FX1-COMMAND-CENTRE-V1",
+  commandId: COMMAND_ID,
+  command: "verify-device",
+  outcome: "rejected",
+  verified: false,
+  reason: "Target not authorized.",
+  checkedAt: "2026-12-26T10:05:00.000Z",
 }
 
 type Harness = {
   deps: ExecuteCommandCentreCommandDeps
   audits: CommandCentreAuditEvent[]
-  sent: Array<{ command: string; targetDeviceId: string; ownerSession: OwnerSessionContext }>
+  sent: Array<{ command: string; commandId: string; targetDeviceId: string; ownerSession: OwnerSessionContext }>
   heartCalls: () => number
 }
 
@@ -91,7 +108,7 @@ function harness(overrides: Partial<ExecuteCommandCentreCommandDeps> = {}): Harn
   return { deps, audits, sent, heartCalls: () => heartCalls }
 }
 
-test("accepted command separates registry, HEART, credential and physical connectivity facts", async () => {
+test("accepted command separates registry, HEART, deployment credential, target binding and physical connectivity facts", async () => {
   const { deps, audits, sent } = harness()
   const result = await executeCommandCentreCommand(deps)
   assert.equal(result.status, 200)
@@ -99,11 +116,13 @@ test("accepted command separates registry, HEART, credential and physical connec
   assert.equal(result.body.state, "accepted")
   assert.equal(result.body.command, "verify-device")
   assert.equal(result.body.commandId, COMMAND_ID)
+  assert.equal(result.body.outcome, "verified")
   assert.equal(result.body.verified, true)
   assert.deepEqual(result.body.verification, {
     ownerAuthorizedRegistryRecord: true,
     shadowcoreHeartAuthorization: "authorized",
-    deviceCredentialVerification: "verified",
+    deploymentCredentialVerification: "verified",
+    targetDeviceVerification: "verified",
     physicalConnectivity: "not_verified",
     physicalConnectivityNote: (result.body.verification as { physicalConnectivityNote: string }).physicalConnectivityNote,
   })
@@ -114,6 +133,7 @@ test("accepted command separates registry, HEART, credential and physical connec
   // Intent audit precedes the signed command; result audit is the accepted outcome.
   assert.deepEqual(audits.map((audit) => audit.outcome), ["intent", "verified"])
   assert.equal(sent.length, 1)
+  assert.equal(sent[0].commandId, COMMAND_ID, "the SHADOWCORE commandId is the same UUID used for local audit correlation")
   assert.equal(sent[0].targetDeviceId, TARGET_DEVICE_ID)
   assert.deepEqual(sent[0].ownerSession, OWNER_SESSION)
 
@@ -258,6 +278,29 @@ test("HEART denial stops the command and is audited without an intent record", a
   assert.deepEqual(audits.map((audit) => audit.outcome), ["heart_failed:permission_denied"])
 })
 
+test("a SHADOWCORE target rejection returns 403 and is never reported as accepted", async () => {
+  let received: Parameters<ExecuteCommandCentreCommandDeps["sendCommand"]>[0] | undefined
+  const { deps, audits } = harness({
+    sendCommand: async (input) => {
+      received = input
+      return TARGET_REJECTED
+    },
+  })
+  const result = await executeCommandCentreCommand(deps)
+  assert.ok(received)
+  assert.equal(received?.targetDeviceId, TARGET_DEVICE_ID)
+  assert.equal(received?.commandId, COMMAND_ID)
+  assert.equal(result.status, 403)
+  assert.equal(result.body.ok, false)
+  assert.equal(result.body.state, "target_rejected")
+  assert.equal(result.body.verified, undefined)
+  assert.equal(result.body.verification, undefined)
+  assert.equal(result.body.commandId, COMMAND_ID)
+  assert.deepEqual(audits.map((audit) => audit.outcome), ["intent", "command_failed:target_rejected"])
+  // A rejected target is never followed by a result ("verified") audit.
+  assert.equal(audits.some((audit) => audit.outcome === "verified"), false)
+})
+
 test("an upstream timeout maps to 503 and is audited as a failure, never accepted", async () => {
   const timeout: CommandCentreCommandResult = { state: "service_unavailable", reason: "timeout" }
   const { deps, audits, sent } = harness({ sendCommand: async () => timeout })
@@ -301,4 +344,6 @@ test("audit details never include credential or assertion material", async () =>
     assert.equal(typeof audit.detail.commandId, "string")
     assert.equal(audit.detail.command, "verify-device")
   }
+  assert.equal(audits[1].detail.targetDeviceVerification, "verified")
+  assert.equal(audits[1].detail.verified, true)
 })
