@@ -28,6 +28,9 @@ export async function POST(request: NextRequest) {
     if (!result.ok) {
       if (result.reason === "invalid_request") return json({ error: "Heartbeat payload is invalid or its inspection does not match the registered platform." }, 400)
       if (result.reason === "invalid_signature") return json({ error: "Device signature is missing or invalid. Use the companion that holds this device's key." }, 401)
+      if (result.reason === "replayed_heartbeat") {
+        return json({ error: "Heartbeat timestamp has already been used. Replayed or out-of-order signed heartbeats are rejected." }, 409)
+      }
       if (result.reason === "invalid_or_expired_credential") {
         return json({ error: "Device credential is invalid or session expired." }, 401)
       }

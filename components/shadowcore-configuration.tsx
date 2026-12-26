@@ -4,6 +4,8 @@ import { useState } from "react"
 import useSWR from "swr"
 import { Check, Copy, KeyRound, Save, Trash2 } from "lucide-react"
 import { apiFetch, swrFetcher } from "@/lib/client-api"
+import { OWNER_REAUTH_HEADER } from "@/lib/owner-fresh-auth-shared"
+import { useFreshAuthorization } from "@/components/fresh-authorization"
 import {
   ErrorNote,
   Notice,
@@ -130,6 +132,7 @@ export function ShadowcoreConfiguration({
   const [savedAt, setSavedAt] = useState<string | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const { requireFreshAuth, dialog: freshAuthDialog } = useFreshAuthorization()
 
   const checkFor = (field: string) => data?.checks.find((check) => check.field === field)
   const selectedPermissions = permissions ?? data?.requestedPermissions ?? []
@@ -150,9 +153,23 @@ export function ShadowcoreConfiguration({
         if (value.trim()) payload[field] = value
       }
       if (allowLoopback) payload.allowInsecureLocalDev = true
+      const touchesEngine = ["engineUrl", "localEngineToken"].some((field) => {
+        const value = payload[field]
+        return typeof value === "string" && value.trim().length > 0
+      })
+      const headers: Record<string, string> = {}
+      if (touchesEngine) {
+        const grant = await requireFreshAuth("engine:config_write")
+        if (!grant) {
+          setSubmitError("Fresh owner authorization is required to change the engine URL or token.")
+          return
+        }
+        headers[OWNER_REAUTH_HEADER] = grant
+      }
       const report = await apiFetch<ShadowcoreConfigReport>("/api/shadowcore/config", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers,
       })
       await mutate(report, { revalidate: false })
       setValues({})
@@ -171,7 +188,19 @@ export function ShadowcoreConfiguration({
     setClearing(true)
     setSubmitError(null)
     try {
-      const report = await apiFetch<ShadowcoreConfigReport>("/api/shadowcore/config", { method: "DELETE" })
+      const clearsStoredEngine = data?.checks.some((check) =>
+        (check.field === "engineUrl" || check.field === "localEngineToken") && check.source === "portal",
+      ) ?? false
+      const headers: Record<string, string> = {}
+      if (clearsStoredEngine) {
+        const grant = await requireFreshAuth("engine:config_write")
+        if (!grant) {
+          setSubmitError("Fresh owner authorization is required to clear the stored engine URL or token.")
+          return
+        }
+        headers[OWNER_REAUTH_HEADER] = grant
+      }
+      const report = await apiFetch<ShadowcoreConfigReport>("/api/shadowcore/config", { method: "DELETE", headers })
       await mutate(report, { revalidate: false })
       setValues({})
       setAllowLoopback(false)
@@ -197,6 +226,7 @@ export function ShadowcoreConfiguration({
   }
 
   return (
+    <>
     <Panel
       title="SHADOWCORE activation"
       description="Validated against the live SHADOWCORE contract. Values saved here are encrypted server-side (AES-256-GCM) and are never returned to the browser."
@@ -457,5 +487,7 @@ export function ShadowcoreConfiguration({
         </div>
       ) : null}
     </Panel>
+    {freshAuthDialog}
+    </>
   )
 }

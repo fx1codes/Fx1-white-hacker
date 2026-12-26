@@ -193,4 +193,12 @@ export const WORKSTATION_SCHEMA: readonly string[] = [
     inspection JSONB NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS fx1_device_inspections_device_idx ON fx1_device_inspections (device_id, reported_at DESC)`,
+
+  /* Per-device replay guard for signed companion heartbeats (additive). */
+  `CREATE TABLE IF NOT EXISTS fx1_device_heartbeat_replay (
+    device_id UUID PRIMARY KEY REFERENCES fx1_devices(id) ON DELETE CASCADE,
+    owner_email TEXT NOT NULL,
+    last_timestamp_ms BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
 ]

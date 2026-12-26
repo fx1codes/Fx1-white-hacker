@@ -1,5 +1,6 @@
-import { NextResponse } from "next/server"
+import { NextResponse } from "next/server.js"
 import { isAdminRequestAuthenticated } from "../../../../lib/admin-session.ts"
+import { isTrustedRequestOrigin } from "../../../../lib/request-origin.ts"
 
 const disconnected = (message: string, status = 503) =>
   NextResponse.json(
@@ -19,6 +20,12 @@ function configuredLoopbackUrl(value: string): URL | null {
 }
 
 export async function GET(request: Request) {
+  if (!isTrustedRequestOrigin(request)) {
+    return NextResponse.json(
+      { error: "Same-origin requests only." },
+      { status: 403, headers: { "Cache-Control": "no-store" } },
+    )
+  }
   if (!(await isAdminRequestAuthenticated(request))) {
     return NextResponse.json({ error: "Administrator authentication required." }, { status: 401, headers: { "Cache-Control": "no-store" } })
   }

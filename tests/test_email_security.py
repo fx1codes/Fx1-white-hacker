@@ -238,6 +238,95 @@ def test_email_api_authorization_storage_and_report_exports(tmp_path: Path) -> N
     assert b"synthetic .test identities" not in pdf_report.content
 
 
+def test_domain_assessment_enforces_attestation_and_persists_actual_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from engine import app as engine_app
+
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_assess(domain: str, selectors: list[str]) -> dict[str, object]:
+        calls.append((domain, selectors))
+        return {
+            "domain": domain,
+            "assessed_at": "2026-12-26T00:00:00+00:00",
+            "risk": "low",
+            "findings": [],
+            "assessment_status": "complete",
+        }
+
+    monkeypatch.setattr(engine_app, "assess_domain", fake_assess)
+    app = engine_app.create_app(
+        engine_app.EngineSettings(
+            scan_roots=(),
+            database_path=tmp_path / "email.sqlite3",
+            api_token="test-only-token",
+        )
+    )
+    valid_payload = {
+        "domain": "example.com",
+        "scope": "  Authorized   mail gateway review  ",
+        "authorized": True,
+        "confirm_assessment": True,
+        "dkim_selectors": ["selector1"],
+    }
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8765",
+        client=("127.0.0.1", 8765),
+    ) as client:
+        headers = {"Authorization": "Bearer test-only-token"}
+        missing_authorization = client.post(
+            "/api/v1/email-security/domains/assess",
+            headers=headers,
+            json={**valid_payload, "authorized": False},
+        )
+        missing_confirmation = client.post(
+            "/api/v1/email-security/domains/assess",
+            headers=headers,
+            json={**valid_payload, "confirm_assessment": False},
+        )
+        short_scope = client.post(
+            "/api/v1/email-security/domains/assess",
+            headers=headers,
+            json={**valid_payload, "scope": "short"},
+        )
+        accepted = client.post(
+            "/api/v1/email-security/domains/assess",
+            headers=headers,
+            json=valid_payload,
+        )
+        history = client.get("/api/v1/email-security/history", headers=headers)
+        record_id = accepted.json()["record_id"]
+        report = client.get(
+            f"/api/v1/email-security/reports/{record_id}?format=json",
+            headers=headers,
+        )
+
+    assert missing_authorization.status_code == 422
+    assert missing_confirmation.status_code == 422
+    assert short_scope.status_code == 422
+    assert calls == [("example.com", ["selector1"])]
+
+    body = accepted.json()
+    assert accepted.status_code == 200
+    assert body["scope"] == "Authorized mail gateway review"
+    assert body["authorization"] == {
+        "authorized": True,
+        "confirm_assessment": True,
+        "scope": "Authorized mail gateway review",
+        "attested_at": body["authorization_attested_at"],
+    }
+    assert body["authorization_confirmed"] is True
+
+    records = history.json()["records"]
+    assert len(records) == 1
+    assert records[0]["scope"] == "Authorized mail gateway review"
+    assert records[0]["payload"]["authorization"] == body["authorization"]
+    assert records[0]["payload"]["authorization_confirmed"] is True
+    assert report.json()["authorization"] == body["authorization"]
+
+
 def test_pdf_escapes_parentheses_and_backslashes() -> None:
     report = {
         "findings": [

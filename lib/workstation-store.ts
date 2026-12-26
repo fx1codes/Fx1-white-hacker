@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { ensureWorkstationSchema, getDatabase, isDatabaseConfigured, type SqlClient } from "./db.ts"
+import { consumeSignedHeartbeatTimestamp, parseSignedHeartbeatTimestamp } from "./heartbeat-replay.ts"
 import {
   deviceSupportsRemoteActions,
   evaluatePermissionProfileGrant,
@@ -398,6 +399,10 @@ export async function revokeDevice(
      WHERE device_id = $1 AND owner_email = $2 AND status = 'pending'`,
     [deviceId, ownerEmail],
   )
+  await sql.query(
+    `DELETE FROM fx1_device_heartbeat_replay WHERE device_id = $1 AND owner_email = $2`,
+    [deviceId, ownerEmail],
+  )
   return { ok: true, device: mapDevice(rows[0]) }
 }
 
@@ -516,6 +521,11 @@ export async function enrollDevice(input: unknown): Promise<EnrollmentResult> {
   ) as DeviceRow[]
   await sql.query(`UPDATE fx1_device_pairing_challenges SET consumed_at = now() WHERE id = $1`, [challengeId])
   if (updated.length === 0) return { ok: false, reason: "already_paired" }
+  // A fresh enrollment credential/key starts a new signed-heartbeat epoch for this device.
+  await sql.query(
+    `DELETE FROM fx1_device_heartbeat_replay WHERE device_id = $1 AND owner_email = $2`,
+    [String(device.id), String(device.owner_email)],
+  )
   if (inspection) {
     await sql.query(
       `INSERT INTO fx1_device_inspections (device_id, owner_email, key_storage, source, inspection)
@@ -610,7 +620,7 @@ export type HeartbeatResult =
       platformVerified: boolean
       keyStorage: DeviceKeyStorage
     }
-  | { ok: false; reason: "invalid_or_expired_credential" | "invalid_signature" | "invalid_request" | "not_enrolled" }
+  | { ok: false; reason: "invalid_or_expired_credential" | "invalid_signature" | "invalid_request" | "replayed_heartbeat" | "not_enrolled" }
 
 export async function recordDeviceHeartbeat(
   deviceKey: unknown,
@@ -625,13 +635,13 @@ export async function recordDeviceHeartbeat(
   if (auth.device.status !== "paired" && auth.device.status !== "authorized") return { ok: false, reason: "not_enrolled" }
 
   const storedPublicKey = typeof auth.row.public_key === "string" && auth.row.public_key.length > 0 ? auth.row.public_key : null
+  let signedTimestampMs: number | null = null
   if (storedPublicKey) {
-    const verified = validateDeviceHeartbeatProof(
-      storedPublicKey,
-      auth.device.deviceKey,
-      proof ?? { signature: null, timestamp: null, bodySha256: null },
-    )
+    const deviceProof = proof ?? { signature: null, timestamp: null, bodySha256: null }
+    const verified = validateDeviceHeartbeatProof(storedPublicKey, auth.device.deviceKey, deviceProof)
     if (!verified) return { ok: false, reason: "invalid_signature" }
+    signedTimestampMs = parseSignedHeartbeatTimestamp(deviceProof.timestamp)
+    if (signedTimestampMs === null) return { ok: false, reason: "invalid_signature" }
   }
 
   const heartbeat = validated.value
@@ -644,6 +654,15 @@ export async function recordDeviceHeartbeat(
   const inspectionChanged = inspection !== null && JSON.stringify(previousInspection) !== JSON.stringify(inspection)
 
   const sql = await db()
+  if (signedTimestampMs !== null) {
+    // Reject a captured heartbeat replayed, or delivered out of order, for this device.
+    const accepted = await consumeSignedHeartbeatTimestamp(sql, {
+      deviceId: auth.device.id,
+      ownerEmail: auth.device.ownerEmail,
+      timestampMs: signedTimestampMs,
+    })
+    if (!accepted) return { ok: false, reason: "replayed_heartbeat" }
+  }
   const now = Date.now()
   const issuedAtMs = auth.row.device_token_issued_at ? Date.parse(iso(auth.row.device_token_issued_at)) : now
   const tokenExpiresAt = deviceSessionExpiry(Number.isFinite(issuedAtMs) ? issuedAtMs : now, now)
