@@ -61,7 +61,9 @@ test("fresh authorization grants are short-lived, purpose-bound and session-boun
   assert.equal(verifyOwnerFreshAuthGrant(issued.grant, { sessionReference: "f".repeat(24), purpose: "device:revoke", now: NOW, env }), null)
   assert.equal(verifyOwnerFreshAuthGrant(issued.grant, { sessionReference: SESSION_REF, purpose: "device:revoke", now: NOW + 301_000, env }), null)
   assert.equal(verifyOwnerFreshAuthGrant(issued.grant, { sessionReference: SESSION_REF, purpose: "device:revoke", now: NOW, env: { FX1_SESSION_SECRET: "another-secret-that-is-also-at-least-32-bytes-long" } }), null)
-  assert.equal(verifyOwnerFreshAuthGrant(`${issued.grant.slice(0, -1)}${issued.grant.endsWith("A") ? "B" : "A"}`, { sessionReference: SESSION_REF, purpose: "device:revoke", now: NOW, env }), null)
+  // Flip the first signature character: the final base64url character carries padding bits that can decode identically.
+  const tamperedSignature = `${issued.grant.split(".")[2].startsWith("A") ? "B" : "A"}${issued.grant.split(".")[2].slice(1)}`
+  assert.equal(verifyOwnerFreshAuthGrant(`${issued.grant.split(".")[0]}.${issued.grant.split(".")[1]}.${tamperedSignature}`, { sessionReference: SESSION_REF, purpose: "device:revoke", now: NOW, env }), null)
   assert.equal(verifyOwnerFreshAuthGrant(undefined, { sessionReference: SESSION_REF, purpose: "device:revoke", now: NOW, env }), null)
 
   assert.equal(issueOwnerFreshAuthGrant({ sessionReference: SESSION_REF, purpose: "device:revoke", ttlSeconds: 900 }, { env }), null)
@@ -158,7 +160,14 @@ test("sensitive device operations require a matching fresh grant", async () => {
   const passed = await devicePatch(request(`/api/devices/${DEVICE_ID}`, {
     method: "PATCH", cookie: token, headers: { "content-type": "application/json", [OWNER_REAUTH_HEADER]: valid.grant }, body,
   }), context)
-  assert.equal(passed.status, 503)
+  // A valid grant passes the step-up gate: the route then reports either its device registry as
+  // unavailable (503, no database configured) or device-not-found (404, database present).
+  assert.ok(
+    passed.status === 404 || passed.status === 503,
+    `expected the fresh grant to pass the step-up gate, received ${passed.status}`,
+  )
+  const passedBody = await passed.json() as { reauthRequired?: boolean }
+  assert.equal(passedBody.reauthRequired, undefined)
 })
 
 test("session revocations require fresh authorization and accept the matching grant", async () => {

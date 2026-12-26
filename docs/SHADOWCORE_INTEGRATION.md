@@ -166,6 +166,10 @@ The engine is never simulated as available, and no unauthenticated execution end
 | POST | `/api/integrations/white-hacker/v1/learning/devices/revoke` | `devices:manage` | Revoke an FX1 device. |
 | POST | `/api/integrations/white-hacker/v1/learning/devices/register` | `devices:manage` | **Not usable by services.** SHADOWCORE answers 403: device enrollment requires independent account approval. |
 
+## Command Centre adapter (proposed, disabled by default)
+
+A WHITE HACKER-side adapter exists for the proposed SHADOWCORE Command Centre contract (`POST /api/integrations/white-hacker/v1/command-centre/status` and `POST /api/integrations/white-hacker/v1/command-centre/commands`, currently permitting only `verify-device`). It is **not connected**: no SHADOWCORE branch or pull request implements these endpoints, so the contract is provisional and the adapter stays disabled unless `SHADOWCORE_COMMAND_CENTRE_ENABLED=true` is set together with a valid service channel and FX1 device credential. The owner-only routes are `GET`/`POST /api/shadowcore/command-centre`; sending a command requires fresh owner authorization (`command_centre:verify_device`), account-scoped device ownership, and HEART verification of the `devices:read` owner assertion. See [`SHADOWCORE_COMMAND_CENTRE_CONTRACT.md`](SHADOWCORE_COMMAND_CENTRE_CONTRACT.md) for the provisional shapes, audit evidence, error mapping and the missing SHADOWCORE dependency.
+
 ## Not exposed to the signed service channel
 
 - Per-organ health (`GET /api/health`) is operator-session only, so WHITE HACKER does not display HEART/BRAIN/MIND/EYES/EARS/MOUTH/SENTINEL subsystem health.
@@ -173,6 +177,7 @@ The engine is never simulated as available, and no unauthenticated execution end
 - SENTINEL alerts and telemetry: no signed endpoint exists yet; the SENTINEL workspace reports "feed not connected" and only lists local security signals.
 - Per-device HEART authorisation for personal devices: approvals are recorded as local owner decisions and labelled `HEART: not available`.
 - SHADOWCORE-side owner assertion enforcement and the revocation endpoint: WHITE HACKER issues `FX1-OWNER-SESSION-V1` assertions on privileged calls and queues revocations, but the current SHADOWCORE branch (`feature/shared-ai-engine-white-hacker`, `5be026f`) does not consume the assertion or expose `POST /api/integrations/white-hacker/v1/owner/session/revocations` yet. The portal marks the revocation capability as not exposed and reports queue status.
+- Command Centre endpoints (`/api/integrations/white-hacker/v1/command-centre/status` and `/commands`): proposed only. No SHADOWCORE branch, open pull request or published contract implements them; the WHITE HACKER adapter is disabled by default and reported as `proposed_unverified` until SHADOWCORE ships the contract.
 
 ## Connection portal
 
