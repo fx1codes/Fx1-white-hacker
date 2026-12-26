@@ -40,6 +40,10 @@ export const OWNER_FRESH_AUTH_PURPOSES = {
     label: "Change SHADOWCORE configuration",
     description: "Encrypted service credentials can be written or cleared.",
   },
+  "command_centre:verify_device": {
+    label: "Send a SHADOWCORE Command Centre verify-device command",
+    description: "A signed verify-device command is sent to SHADOWCORE for an owner-authorized device.",
+  },
 } as const
 
 export type FreshAuthPurpose = keyof typeof OWNER_FRESH_AUTH_PURPOSES
@@ -60,6 +64,7 @@ export const SENSITIVE_OWNER_OPERATIONS: Array<{ operation: string; purpose: Fre
   { operation: "PATCH /api/devices/:id (revoke)", purpose: "device:revoke" },
   { operation: "POST /api/devices/:id/actions", purpose: "device:action_queue" },
   { operation: "POST /api/devices/:id/capabilities", purpose: "device:capability_request" },
+  { operation: "POST /api/shadowcore/command-centre", purpose: "command_centre:verify_device" },
   { operation: "POST /api/admin/sessions (revoke-session)", purpose: "session:revoke" },
   { operation: "POST /api/admin/sessions (revoke-other-sessions)", purpose: "session:revoke_others" },
   { operation: "POST /api/admin/sessions (revoke-remembered-device)", purpose: "session:revoke_remembered_device" },

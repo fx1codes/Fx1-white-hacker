@@ -21,6 +21,9 @@ const SERVICE_ID = "white-hacker"
 const VERIFY_PATH = "/api/integrations/white-hacker/v1/auth/verify"
 const STATUS_PATH = "/api/integrations/white-hacker/v1/status"
 const CAPABILITIES_PATH = "/api/integrations/white-hacker/v1/capabilities"
+export const COMMAND_CENTRE_STATUS_PATH = "/api/integrations/white-hacker/v1/command-centre/status"
+export const COMMAND_CENTRE_COMMANDS_PATH = "/api/integrations/white-hacker/v1/command-centre/commands"
+export const COMMAND_CENTRE_OWNER_SCOPE = "devices:read" as const
 const REQUIRED_PERMISSIONS = ["service:verify", "service:status:read"] as const
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/
 const DEFAULT_TIMEOUT_MS = 3_000
@@ -785,4 +788,44 @@ export async function callShadowcoreOwnerRevocation(
     env: resolved.env,
   }
   return requestEndpoint(config, OWNER_SESSION_REVOCATION_PATH, requestOptions, "POST", payload)
+}
+
+export type ShadowcoreCommandCentreTarget = "status" | "commands"
+
+/**
+ * Signed POST to the proposed SHADOWCORE Command Centre contract. The request
+ * carries the FX1-SERVICE-REQUEST-V1 signature plus a fresh, nonce-bound
+ * FX1-OWNER-SESSION-V1 assertion scoped to `devices:read`. Owner-session
+ * context is required: the adapter never sends a Command Centre request without
+ * a server-verified WHITE HACKER owner session.
+ */
+export async function callShadowcoreCommandCentre(
+  target: ShadowcoreCommandCentreTarget,
+  payload: Record<string, unknown>,
+  options: ClientOptions = {},
+): Promise<ShadowcoreEndpointResult> {
+  const resolved = await resolveClientConfiguration(options)
+  const config = resolved.config
+  if (!config) return resolved.anyPresent
+    ? { state: "configuration_error" }
+    : { state: "not_configured" }
+  if (!options.ownerSession) return { state: "configuration_error" }
+  const requestOptions = {
+    fetcher: options.fetcher ?? globalThis.fetch,
+    now: options.now ?? Date.now,
+    nonceFactory: options.nonceFactory ?? (() => randomBytes(32).toString("base64url")),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    onTiming: options.onTiming,
+    env: resolved.env,
+    ownerSession: options.ownerSession,
+    onOwnerAssertion: options.onOwnerAssertion,
+  }
+  return requestEndpoint(
+    config,
+    target === "status" ? COMMAND_CENTRE_STATUS_PATH : COMMAND_CENTRE_COMMANDS_PATH,
+    requestOptions,
+    "POST",
+    payload,
+    COMMAND_CENTRE_OWNER_SCOPE,
+  )
 }
