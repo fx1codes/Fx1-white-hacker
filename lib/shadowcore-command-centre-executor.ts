@@ -4,6 +4,7 @@ import {
   COMMAND_CENTRE_FAILURE_STATUS,
   COMMAND_CENTRE_PHYSICAL_CONNECTIVITY_NOTE,
   COMMAND_CENTRE_SCOPE,
+  COMMAND_CENTRE_TARGET_REJECTED_MESSAGE,
   SHADOWCORE_COMMAND_CENTRE_VERSION,
   evaluateCommandCentreTarget,
   type CommandCentreCommand,
@@ -47,6 +48,7 @@ export type ExecuteCommandCentreCommandDeps = {
   verifyHeart: () => Promise<CommandCentreHeartGate>
   sendCommand: (input: {
     command: CommandCentreCommand
+    commandId: string
     targetDeviceId: string
     ownerSession: OwnerSessionContext
   }) => Promise<CommandCentreCommandResult>
@@ -122,12 +124,33 @@ export async function executeCommandCentreCommand(
     return { status: 503, body: { ...AUDIT_UNAVAILABLE, commandId } }
   }
 
-  // 4. One signed SHADOWCORE Command Centre command.
+  // 4. One signed SHADOWCORE Command Centre command carrying the selected target.
   const result = await deps.sendCommand({
     command,
+    commandId,
     targetDeviceId: target.deviceId,
     ownerSession: heart.ownerSession,
   })
+  // SHADOWCORE HEART completed the target check and rejected the binding:
+  // this is a denial, never an accepted verification.
+  if (result.state === "target_rejected") {
+    await refusalAudit("command_failed:target_rejected", {
+      commandId,
+      command,
+      targetDeviceId: target.deviceId,
+      state: result.state,
+      scope: COMMAND_CENTRE_SCOPE,
+    })
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        state: "target_rejected",
+        error: COMMAND_CENTRE_TARGET_REJECTED_MESSAGE,
+        commandId,
+      },
+    }
+  }
   if (result.state !== "accepted") {
     await refusalAudit(`command_failed:${result.state}`, {
       commandId,
@@ -182,6 +205,7 @@ export async function executeCommandCentreCommand(
     targetDeviceId,
     scope: COMMAND_CENTRE_SCOPE,
     verified: result.verified,
+    targetDeviceVerification: result.verification.targetDeviceVerification,
   })
   if (!resultRecorded) {
     return { status: 503, body: { ...AUDIT_UNAVAILABLE, commandId } }
@@ -199,12 +223,15 @@ export async function executeCommandCentreCommand(
       contractVersion: SHADOWCORE_COMMAND_CENTRE_VERSION,
       outcome: "verified",
       verified: result.verified,
-      // A successful verify-device proves the registry record, HEART and the
-      // deployment device credential; it never proves physical connectivity.
+      // A successful verify-device proves the registry record, HEART, the
+      // calling deployment credential and SHADOWCORE's target binding for the
+      // transmitted targetDeviceId; it never proves physical connectivity or
+      // that the deployment credential itself authorizes the target.
       verification: {
         ownerAuthorizedRegistryRecord: true,
         shadowcoreHeartAuthorization: result.verification.shadowcoreHeartAuthorization,
-        deviceCredentialVerification: result.verification.deviceCredentialVerification,
+        deploymentCredentialVerification: result.verification.deploymentCredentialVerification,
+        targetDeviceVerification: result.verification.targetDeviceVerification,
         physicalConnectivity: result.verification.physicalConnectivity,
         physicalConnectivityNote: COMMAND_CENTRE_PHYSICAL_CONNECTIVITY_NOTE,
       },

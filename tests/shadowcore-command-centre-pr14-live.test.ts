@@ -18,10 +18,10 @@ import {
 
 /**
  * Cross-repository contract test against the real SHADOWCORE PR #14
- * `server/commandCentre.ts` route. Opt-in like SHADOWCORE's own
- * `WHITE_HACKER_CHECKOUT` test:
+ * `server/commandCentre.ts` route (explicit FX1-COMMAND-CENTRE-V1 envelope at
+ * commit 7182221). Opt-in like SHADOWCORE's own `WHITE_HACKER_CHECKOUT` test:
  *
- *   SHADOWCORE_PR14_CHECKOUT=/path/to/shadow-core@4d2c19d npm test
+ *   SHADOWCORE_PR14_CHECKOUT=/path/to/shadow-core@7182221 npm test
  *
  * The checkout must be a SHADOWCORE tree containing `server/commandCentre.ts`
  * with dependencies installed. Skipped (not failed) when the checkout is absent.
@@ -172,6 +172,7 @@ test("WHITE HACKER adapter passes the real SHADOWCORE PR #14 Command Centre rout
     assert.equal(enroll.status, 201)
 
     const sessionReference = "a".repeat(24)
+    const workstationId = randomUUID()
     const grant = await admin("grant", {
       accountId,
       keyId,
@@ -179,7 +180,7 @@ test("WHITE HACKER adapter passes the real SHADOWCORE PR #14 Command Centre rout
       deviceId: challengeBody.deviceId,
       expiresAt,
       sessionRef: sessionReference,
-      workstationId: "pc",
+      workstationId,
       rememberedDeviceId: null,
     })
     assert.equal(grant.status, 201)
@@ -197,44 +198,76 @@ test("WHITE HACKER adapter passes the real SHADOWCORE PR #14 Command Centre rout
     }
     const ownerSession = { sessionReference, accountId, deviceId: challengeBody.deviceId }
 
-    await t.test("status returns the real PR #14 snapshot with no connectivity claim", async () => {
+    await t.test("status returns the real explicit V1 envelope with no connectivity claim", async () => {
       const status = await fetchCommandCentreStatus({ env, ownerSession })
       assert.equal(status.state, "verified")
       if (status.state !== "verified") return
-      assert.equal(status.overall, "degraded")
-      assert.equal(status.heart, "authorized")
-      assert.equal(status.whiteHacker, "authenticated")
-      assert.deepEqual(status.device, { enrolled: true, authorized: true })
-      assert.equal(status.providers.ollama, "unavailable")
-      assert.equal(status.components.sentinel, "unverified")
-      assert.equal(status.verification.deviceCredentialVerification, "verified")
+      assert.equal(status.version, "FX1-COMMAND-CENTRE-V1")
+      assert.equal(status.status, "degraded")
+      assert.deepEqual(status.commands, ["verify-device"])
+      assert.equal(new Date(status.checkedAt).toISOString(), status.checkedAt)
+      assert.equal(status.verification.deploymentCredentialVerification, "verified")
       assert.equal(status.verification.physicalConnectivity, "not_verified")
-      assert.ok(status.recent.some((event) => event.action === "heart:devices:read" && event.outcome === "allowed"))
       assert.equal(JSON.stringify(status).includes(deviceToken), false)
     })
 
-    await t.test("verify-device returns the real PR #14 command response", async () => {
+    await t.test("verify-device verifies the selected target workstation through the real PR #14 route", async () => {
       const result = await sendCommandCentreCommand(
-        { command: "verify-device", targetDeviceId: randomUUID(), ownerSession },
+        { command: "verify-device", targetDeviceId: workstationId, ownerSession },
         { env },
       )
       assert.equal(result.state, "accepted")
       if (result.state !== "accepted") return
       assert.equal(result.command, "verify-device")
+      assert.equal(result.outcome, "verified")
       assert.equal(result.verified, true)
+      assert.equal(result.verification.targetDeviceVerification, "verified")
       assert.equal(result.verification.physicalConnectivity, "not_verified")
+
+      // A workstation without an active grant is rejected, not accepted.
+      const ungranted = await sendCommandCentreCommand(
+        { command: "verify-device", targetDeviceId: randomUUID(), ownerSession },
+        { env },
+      )
+      assert.equal(ungranted.state, "target_rejected")
+      if (ungranted.state === "target_rejected") {
+        assert.equal(ungranted.outcome, "rejected")
+        assert.equal(ungranted.verified, false)
+      }
     })
 
-    await t.test("the real route rejects the former provisional body fields with 400", async () => {
+    await t.test("the real route accepts the legacy deployment-only envelope for comparison", async () => {
       const status = await callShadowcoreCommandCentre(
         "status",
-        { version: "FX1-COMMAND-CENTRE-V1", requestId: "00000000-0000-4000-8000-000000000000", accountId, deviceId: challengeBody.deviceId, deviceToken },
+        { accountId, deviceId: challengeBody.deviceId, deviceToken },
+        { env, ownerSession },
+      )
+      assert.equal(status.state, "response")
+      if (status.state === "response") {
+        const payload = status.payload as Record<string, unknown>
+        assert.equal(typeof payload.overall, "string")
+        assert.equal("version" in payload, false)
+      }
+      const command = await callShadowcoreCommandCentre(
+        "commands",
+        { accountId, deviceId: challengeBody.deviceId, deviceToken, command: "verify-device" },
+        { env, ownerSession },
+      )
+      assert.deepEqual(command, { state: "response", payload: { command: "verify-device", verified: true }, status: 200 })
+    })
+
+    await t.test("the real route rejects partial V1 envelopes with 400", async () => {
+      // version present but requestId missing → partial V1 must not downgrade.
+      const status = await callShadowcoreCommandCentre(
+        "status",
+        { version: "FX1-COMMAND-CENTRE-V1", accountId, deviceId: challengeBody.deviceId, deviceToken },
         { env, ownerSession },
       )
       assert.deepEqual(status, { state: "invalid_request", status: 400 })
+      // version present but targetDeviceId missing → partial V1 commands.
       const command = await callShadowcoreCommandCentre(
         "commands",
-        { version: "FX1-COMMAND-CENTRE-V1", commandId: "00000000-0000-4000-8000-000000000000", command: "verify-device", accountId, deviceId: challengeBody.deviceId, deviceToken, targetDeviceId: "11111111-1111-4111-8111-111111111111" },
+        { version: "FX1-COMMAND-CENTRE-V1", commandId: randomUUID(), command: "verify-device", accountId, deviceId: challengeBody.deviceId, deviceToken },
         { env, ownerSession },
       )
       assert.deepEqual(command, { state: "invalid_request", status: 400 })
@@ -244,7 +277,7 @@ test("WHITE HACKER adapter passes the real SHADOWCORE PR #14 Command Centre rout
       const wrongAccount = `fx1_${"c".repeat(64)}`
       const result = await callShadowcoreCommandCentre(
         "status",
-        { accountId: wrongAccount, deviceId: challengeBody.deviceId, deviceToken },
+        { version: "FX1-COMMAND-CENTRE-V1", requestId: randomUUID(), accountId: wrongAccount, deviceId: challengeBody.deviceId, deviceToken },
         { env, ownerSession: { ...ownerSession, accountId: wrongAccount } },
       )
       assert.equal(result.state, "permission_denied")
