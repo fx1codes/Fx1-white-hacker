@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto"
 import type { OwnerSessionContext, OwnerSessionScope } from "./owner-session-assertion.ts"
 import {
   evaluateShadowcoreConfig,
@@ -17,17 +16,21 @@ import {
 } from "./shadowcore-client.ts"
 
 /**
- * WHITE HACKER adapter for the proposed SHADOWCORE Command Centre contract.
+ * WHITE HACKER adapter for the SHADOWCORE Command Centre contract.
  *
- * The contract is UNVERIFIED: no SHADOWCORE branch, open pull request or
- * published document implements these endpoints yet. The adapter therefore
- * stays disabled unless SHADOWCORE_COMMAND_CENTRE_ENABLED=true is configured
- * together with a usable signed service channel and FX1 device credential,
- * and it validates every SHADOWCORE response strictly against the provisional
- * shapes below. Anything unexpected is reported as `contract_mismatch` and
- * never interpreted. Owner authentication stays in WHITE HACKER; SHADOWCORE
- * HEART remains responsible for independently verifying the signed
- * FX1-OWNER-SESSION-V1 assertion carried on every request.
+ * Aligned with SHADOWCORE PR #14 (Fx1cryptos/shadow-core commit 4d2c19d,
+ * `server/commandCentre.ts` and `docs/command-centre.md`). SHADOWCORE rejects
+ * any request field outside its allowlist (`accountId`, `deviceId`,
+ * `deviceToken`, plus `command` for commands) and does not echo a version,
+ * request id, command id or timestamp. This adapter therefore sends exactly
+ * those fields and validates the exact response shapes below. Anything else is
+ * reported as `contract_mismatch` and never interpreted as success.
+ *
+ * The adapter stays disabled unless SHADOWCORE_COMMAND_CENTRE_ENABLED=true is
+ * configured together with a usable signed service channel and FX1 device
+ * credential. Owner authentication stays in WHITE HACKER; SHADOWCORE HEART
+ * independently verifies the signed FX1-OWNER-SESSION-V1 assertion carried on
+ * every request.
  *
  * See docs/SHADOWCORE_COMMAND_CENTRE_CONTRACT.md.
  */
@@ -39,40 +42,82 @@ if (typeof window !== "undefined") {
 export const SHADOWCORE_COMMAND_CENTRE_ENABLED = "SHADOWCORE_COMMAND_CENTRE_ENABLED"
 export const SHADOWCORE_COMMAND_CENTRE_VERSION = "FX1-COMMAND-CENTRE-V1"
 export const COMMAND_CENTRE_SCOPE: OwnerSessionScope = COMMAND_CENTRE_OWNER_SCOPE
+export const COMMAND_CENTRE_STATUS_PERMISSION = "service:status:read" as const
 
 export const COMMAND_CENTRE_COMMANDS = ["verify-device"] as const
 export type CommandCentreCommand = (typeof COMMAND_CENTRE_COMMANDS)[number]
 
-export const COMMAND_CENTRE_STATUS_VALUES = ["available", "degraded", "unavailable"] as const
-export type CommandCentreStatusValue = (typeof COMMAND_CENTRE_STATUS_VALUES)[number]
+/** Source reference the adapter is aligned against. Not a live staging result. */
+export const SHADOWCORE_COMMAND_CENTRE_PR = {
+  repository: "Fx1cryptos/shadow-core",
+  pullRequest: 14,
+  commit: "4d2c19d4833c3786f6a5c004acfb1bc5bb4f5714",
+  sources: ["server/commandCentre.ts", "docs/command-centre.md"],
+} as const
 
-export const COMMAND_CENTRE_OUTCOMES = ["verified", "rejected", "pending"] as const
-export type CommandCentreOutcome = (typeof COMMAND_CENTRE_OUTCOMES)[number]
+export const COMMAND_CENTRE_PHYSICAL_CONNECTIVITY = "not_verified" as const
+export const COMMAND_CENTRE_PHYSICAL_CONNECTIVITY_NOTE =
+  "Device credential and HEART verification do not establish physical device connectivity. A device must complete an authorized device connection before it can be shown as online."
+
+export const COMMAND_CENTRE_HEALTH_VALUES = [
+  "available",
+  "unavailable",
+  "not_configured",
+  "disabled",
+  "unverified",
+] as const
+export type CommandCentreHealthValue = (typeof COMMAND_CENTRE_HEALTH_VALUES)[number]
+
+const OVERALL_VALUES = ["ready", "degraded"] as const
+const UNVERIFIED_COMPONENTS = ["ear", "eyes", "mouth", "sentinel"] as const
+const STATUS_RESPONSE_KEYS = [
+  "overall",
+  "mind",
+  "brain",
+  "providers",
+  "heart",
+  "device",
+  "whiteHacker",
+  "ear",
+  "eyes",
+  "mouth",
+  "sentinel",
+  "recent",
+] as const
+const COMMAND_RESPONSE_KEYS = ["command", "verified"] as const
+const DEVICE_RESPONSE_KEYS = ["enrolled", "authorized"] as const
+const RECENT_EVENT_KEYS = ["timestamp", "action", "outcome"] as const
 
 const TARGET_DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
-const MAX_REASON_LENGTH = 120
+const PROVIDER_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
+const RECENT_ACTION_PATTERN = /^[A-Za-z0-9:_.-]{1,80}$/
+// SHADOWCORE audit outcomes include allowed, denied, success, error, conflict,
+// duplicate, invalid and unavailable; validate the token shape, not a closed list.
+const RECENT_OUTCOME_PATTERN = /^[a-z][a-z0-9_:-]{0,31}$/
+const MAX_PROVIDERS = 32
+const MAX_RECENT_EVENTS = 10
 
 export function isCommandCentreCommand(value: unknown): value is CommandCentreCommand {
   return typeof value === "string" && (COMMAND_CENTRE_COMMANDS as readonly string[]).includes(value)
 }
 
-/**
- * Provisional contract descriptor surfaced to the owner portal and docs.
- * `verifiedAgainstShadowcore` stays false until SHADOWCORE publishes and
- * implements the endpoints documented in docs/SHADOWCORE_COMMAND_CENTRE_CONTRACT.md.
- */
 export const COMMAND_CENTRE_CONTRACT = {
   version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-  status: "proposed_unverified",
-  verifiedAgainstShadowcore: false,
+  status: "aligned_with_shadowcore_pr14",
+  verifiedAgainstShadowcore: true,
+  verificationMethod: "source_and_fixture_alignment",
+  liveBackendVerified: false,
+  shadowcore: SHADOWCORE_COMMAND_CENTRE_PR,
   endpoints: {
-    status: { method: "POST", path: COMMAND_CENTRE_STATUS_PATH },
-    commands: { method: "POST", path: COMMAND_CENTRE_COMMANDS_PATH },
+    status: { method: "POST", path: COMMAND_CENTRE_STATUS_PATH, rateLimitPerMinute: 30 },
+    commands: { method: "POST", path: COMMAND_CENTRE_COMMANDS_PATH, rateLimitPerMinute: 5 },
   },
   authorizedCommands: [...COMMAND_CENTRE_COMMANDS],
   ownerScope: COMMAND_CENTRE_SCOPE,
+  statusPermission: COMMAND_CENTRE_STATUS_PERMISSION,
   enableVariable: SHADOWCORE_COMMAND_CENTRE_ENABLED,
-  verificationNote: "SHADOWCORE has not implemented or documented these endpoints in any reviewed branch, open pull request or published contract. Request and response shapes are provisional, strictly validated, and the adapter is disabled by default.",
+  physicalConnectivity: COMMAND_CENTRE_PHYSICAL_CONNECTIVITY,
+  note: "Aligned with the SHADOWCORE PR #14 request and response schema (commit 4d2c19d). SHADOWCORE rejects request fields outside its allowlist and returns no version, request id, command id or timestamp echo, so the adapter sends only the SHADOWCORE fields and generates its own commandId for WHITE HACKER audit correlation. The adapter remains disabled by default and is verified against source-aligned fixtures, not a live staging backend.",
 } as const
 
 export type CommandCentreEnvironment = ShadowcoreConfigEnvironment & {
@@ -168,30 +213,89 @@ export type CommandCentreEndpointFailure =
   | { state: "unsupported_command" }
   | { state: "invalid_target" }
 
+export const COMMAND_CENTRE_FAILURE_STATUS: Record<CommandCentreEndpointFailure["state"], number> = {
+  disabled: 503,
+  not_configured: 503,
+  configuration_error: 503,
+  authentication_failed: 502,
+  permission_denied: 403,
+  endpoint_not_found: 502,
+  invalid_request: 400,
+  rate_limited: 429,
+  request_rejected: 502,
+  upstream_error: 502,
+  service_unavailable: 503,
+  contract_mismatch: 502,
+  unsupported_command: 400,
+  invalid_target: 400,
+}
+
+export const COMMAND_CENTRE_FAILURE_MESSAGE: Record<CommandCentreEndpointFailure["state"], string> = {
+  disabled: "SHADOWCORE Command Centre integration is disabled on this deployment.",
+  not_configured: "SHADOWCORE Command Centre integration is not configured.",
+  configuration_error: "SHADOWCORE Command Centre configuration is invalid.",
+  authentication_failed: "SHADOWCORE rejected the WHITE HACKER service identity or device credential.",
+  permission_denied: "SHADOWCORE denied the Command Centre permission.",
+  endpoint_not_found: "SHADOWCORE does not expose the Command Centre contract on this deployment.",
+  invalid_request: "SHADOWCORE rejected the Command Centre request as invalid.",
+  rate_limited: "SHADOWCORE Command Centre is rate limited.",
+  request_rejected: "SHADOWCORE rejected the Command Centre request.",
+  upstream_error: "SHADOWCORE Command Centre returned a server error.",
+  service_unavailable: "SHADOWCORE Command Centre is unavailable.",
+  contract_mismatch: "SHADOWCORE Command Centre returned a response that does not match its PR #14 contract.",
+  unsupported_command: "Unsupported Command Centre command.",
+  invalid_target: "Invalid target device identifier.",
+}
+
+export type CommandCentreRecentEvent = {
+  timestamp: string
+  action: string
+  outcome: string
+}
+
+export type CommandCentreDeviceVerification = {
+  shadowcoreHeartAuthorization: "authorized"
+  deviceCredentialVerification: "verified"
+  physicalConnectivity: typeof COMMAND_CENTRE_PHYSICAL_CONNECTIVITY
+}
+
 export type CommandCentreStatusResult =
   | CommandCentreEndpointFailure
   | {
       state: "verified"
-      requestId: string
-      status: CommandCentreStatusValue
-      commands: CommandCentreCommand[]
-      checkedAt: string | null
+      overall: (typeof OVERALL_VALUES)[number]
+      mind: CommandCentreHealthValue
+      brain: CommandCentreHealthValue
+      providers: Record<string, CommandCentreHealthValue>
+      heart: "authorized"
+      whiteHacker: "authenticated"
+      components: { ear: "unverified"; eyes: "unverified"; mouth: "unverified"; sentinel: "unverified" }
+      device: { enrolled: true; authorized: true }
+      recent: CommandCentreRecentEvent[]
+      verification: CommandCentreDeviceVerification
     }
 
 export type CommandCentreCommandResult =
   | CommandCentreEndpointFailure
   | {
       state: "accepted"
-      commandId: string
       command: CommandCentreCommand
-      outcome: CommandCentreOutcome
-      verified: boolean
-      reason: string | null
-      checkedAt: string | null
+      verified: true
+      verification: CommandCentreDeviceVerification
     }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function hasExactKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(record)
+  if (actual.length !== keys.length) return false
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(record, key))
+}
+
+function isHealthValue(value: unknown): value is CommandCentreHealthValue {
+  return typeof value === "string" && (COMMAND_CENTRE_HEALTH_VALUES as readonly string[]).includes(value)
 }
 
 function mapEndpointResult(result: ShadowcoreEndpointResult): CommandCentreEndpointFailure | null {
@@ -204,7 +308,10 @@ function mapEndpointResult(result: ShadowcoreEndpointResult): CommandCentreEndpo
     case "invalid_request": return { state: "invalid_request" }
     case "endpoint_not_found": return { state: "endpoint_not_found" }
     case "rate_limited": return { state: "rate_limited" }
-    case "request_rejected": return { state: "request_rejected", status: result.status }
+    case "request_rejected":
+      // SHADOWCORE answers 426 when the configured origin is not HTTPS: a deployment configuration problem.
+      if (result.status === 426) return { state: "configuration_error" }
+      return { state: "request_rejected", status: result.status }
     case "upstream_error": return { state: "upstream_error", status: result.status }
     case "service_unavailable": return { state: "service_unavailable", reason: result.reason }
     case "protocol_error": return { state: "contract_mismatch" }
@@ -212,73 +319,99 @@ function mapEndpointResult(result: ShadowcoreEndpointResult): CommandCentreEndpo
   }
 }
 
-/** Optional timestamp: absent -> null; non-empty ISO string -> normalized ISO; anything else invalid (undefined). */
-function normalizeIsoTimestamp(value: unknown): string | null | undefined {
-  if (value === undefined || value === null) return null
-  if (typeof value !== "string" || value.length > 64) return undefined
-  const parsed = Date.parse(value)
-  if (!Number.isFinite(parsed)) return undefined
-  try {
-    return new Date(parsed).toISOString()
-  } catch {
-    return undefined
+function parseRecentEvent(value: unknown): CommandCentreRecentEvent | null {
+  if (!isRecord(value) || !hasExactKeys(value, RECENT_EVENT_KEYS)) return null
+  const { timestamp, action, outcome } = value
+  if (typeof timestamp !== "string" || timestamp.length > 64) return null
+  const parsed = Date.parse(timestamp)
+  if (!Number.isFinite(parsed)) return null
+  if (typeof action !== "string" || !RECENT_ACTION_PATTERN.test(action)) return null
+  if (typeof outcome !== "string" || !RECENT_OUTCOME_PATTERN.test(outcome)) return null
+  return {
+    timestamp: new Date(parsed).toISOString(),
+    action,
+    outcome,
   }
 }
 
-/** Bounded, control-character-free reason text. undefined means the field had an invalid type. */
-function sanitizeReason(value: unknown): string | null | undefined {
-  if (value === undefined || value === null) return null
-  if (typeof value !== "string") return undefined
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_REASON_LENGTH).trim()
-  return cleaned.length > 0 ? cleaned : null
-}
+/**
+ * Strict validation of the SHADOWCORE PR #14 `command-centre/status` response.
+ * The exact field set is required; a response that carries the legacy
+ * provisional shape (version/requestId/status/commands/checkedAt) is rejected.
+ */
+function parseStatusResponse(payload: unknown): CommandCentreStatusResult {
+  if (!isRecord(payload) || !hasExactKeys(payload, STATUS_RESPONSE_KEYS)) return { state: "contract_mismatch" }
+  if (typeof payload.overall !== "string" || !(OVERALL_VALUES as readonly string[]).includes(payload.overall)) {
+    return { state: "contract_mismatch" }
+  }
+  if (!isHealthValue(payload.mind) || !isHealthValue(payload.brain)) return { state: "contract_mismatch" }
+  if (payload.heart !== "authorized" || payload.whiteHacker !== "authenticated") return { state: "contract_mismatch" }
 
-function parseStatusResponse(payload: unknown, requestId: string): CommandCentreStatusResult {
-  if (!isRecord(payload)) return { state: "contract_mismatch" }
-  if (payload.version !== SHADOWCORE_COMMAND_CENTRE_VERSION) return { state: "contract_mismatch" }
-  if (payload.requestId !== requestId) return { state: "contract_mismatch" }
-  if (typeof payload.status !== "string" || !(COMMAND_CENTRE_STATUS_VALUES as readonly string[]).includes(payload.status)) {
+  if (!isRecord(payload.providers)) return { state: "contract_mismatch" }
+  const providerEntries = Object.entries(payload.providers)
+  if (providerEntries.length > MAX_PROVIDERS) return { state: "contract_mismatch" }
+  const providers: Record<string, CommandCentreHealthValue> = {}
+  for (const [key, value] of providerEntries) {
+    if (!PROVIDER_KEY_PATTERN.test(key) || !isHealthValue(value)) return { state: "contract_mismatch" }
+    providers[key] = value
+  }
+
+  if (!isRecord(payload.device) || !hasExactKeys(payload.device, DEVICE_RESPONSE_KEYS)) {
     return { state: "contract_mismatch" }
   }
-  if (!Array.isArray(payload.commands) || !payload.commands.every((entry) => typeof entry === "string")) {
+  if (payload.device.enrolled !== true || payload.device.authorized !== true) return { state: "contract_mismatch" }
+
+  for (const component of UNVERIFIED_COMPONENTS) {
+    if (payload[component] !== "unverified") return { state: "contract_mismatch" }
+  }
+
+  if (!Array.isArray(payload.recent) || payload.recent.length > MAX_RECENT_EVENTS) {
     return { state: "contract_mismatch" }
   }
-  const checkedAt = normalizeIsoTimestamp(payload.checkedAt)
-  if (checkedAt === undefined) return { state: "contract_mismatch" }
-  const commands = [...new Set(payload.commands.filter(isCommandCentreCommand))]
+  const recent: CommandCentreRecentEvent[] = []
+  for (const entry of payload.recent) {
+    const parsed = parseRecentEvent(entry)
+    if (!parsed) return { state: "contract_mismatch" }
+    recent.push(parsed)
+  }
+
   return {
     state: "verified",
-    requestId,
-    status: payload.status as CommandCentreStatusValue,
-    commands,
-    checkedAt,
+    overall: payload.overall as (typeof OVERALL_VALUES)[number],
+    mind: payload.mind,
+    brain: payload.brain,
+    providers,
+    heart: "authorized",
+    whiteHacker: "authenticated",
+    components: { ear: "unverified", eyes: "unverified", mouth: "unverified", sentinel: "unverified" },
+    device: { enrolled: true, authorized: true },
+    recent,
+    verification: {
+      shadowcoreHeartAuthorization: "authorized",
+      deviceCredentialVerification: "verified",
+      physicalConnectivity: COMMAND_CENTRE_PHYSICAL_CONNECTIVITY,
+    },
   }
 }
 
-function parseCommandResponse(
-  payload: unknown,
-  expected: { commandId: string; command: CommandCentreCommand },
-): CommandCentreCommandResult {
-  if (!isRecord(payload)) return { state: "contract_mismatch" }
-  if (payload.version !== SHADOWCORE_COMMAND_CENTRE_VERSION) return { state: "contract_mismatch" }
-  if (payload.commandId !== expected.commandId) return { state: "contract_mismatch" }
-  if (payload.command !== expected.command) return { state: "contract_mismatch" }
-  if (typeof payload.outcome !== "string" || !(COMMAND_CENTRE_OUTCOMES as readonly string[]).includes(payload.outcome)) {
-    return { state: "contract_mismatch" }
-  }
-  if (typeof payload.verified !== "boolean") return { state: "contract_mismatch" }
-  const reason = sanitizeReason(payload.reason)
-  if (reason === undefined) return { state: "contract_mismatch" }
-  const checkedAt = normalizeIsoTimestamp(payload.checkedAt)
-  if (checkedAt === undefined) return { state: "contract_mismatch" }
+/**
+ * Strict validation of the SHADOWCORE PR #14 `command-centre/commands`
+ * response: exactly `{ command: "verify-device", verified: true }`. The
+ * command only verifies the calling WHITE HACKER deployment credential; it does
+ * not establish physical connectivity of any device.
+ */
+function parseCommandResponse(payload: unknown, expected: CommandCentreCommand): CommandCentreCommandResult {
+  if (!isRecord(payload) || !hasExactKeys(payload, COMMAND_RESPONSE_KEYS)) return { state: "contract_mismatch" }
+  if (payload.command !== expected || payload.verified !== true) return { state: "contract_mismatch" }
   return {
     state: "accepted",
-    commandId: expected.commandId,
-    command: expected.command,
-    outcome: payload.outcome as CommandCentreOutcome,
-    verified: payload.verified,
-    reason,
-    checkedAt,
+    command: expected,
+    verified: true,
+    verification: {
+      shadowcoreHeartAuthorization: "authorized",
+      deviceCredentialVerification: "verified",
+      physicalConnectivity: COMMAND_CENTRE_PHYSICAL_CONNECTIVITY,
+    },
   }
 }
 
@@ -286,7 +419,7 @@ function parseCommandResponse(
  * Signed Command Centre status probe. Returns a failure state without sending
  * anything when the integration is disabled or not fully configured, or when
  * no verified owner session is supplied. Every field returned to callers is
- * allowlisted; unknown upstream fields are discarded.
+ * allowlisted; SHADOWCORE's exact PR #14 response shape is required.
  */
 export async function fetchCommandCentreStatus(options: ClientOptions = {}): Promise<CommandCentreStatusResult> {
   const resolved = await resolveCommandCentre(options)
@@ -295,12 +428,9 @@ export async function fetchCommandCentreStatus(options: ClientOptions = {}): Pro
   const deviceToken = resolved.evaluation.resolved.deviceToken
   if (!deviceToken) return { state: "configuration_error" }
 
-  const requestId = randomUUID()
   const result = await callShadowcoreCommandCentre(
     "status",
     {
-      version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-      requestId,
       accountId: options.ownerSession.accountId,
       deviceId: options.ownerSession.deviceId,
       deviceToken,
@@ -308,7 +438,7 @@ export async function fetchCommandCentreStatus(options: ClientOptions = {}): Pro
     { ...options, env: resolved.env, portalConfig: resolved.portal },
   )
   if (result.state !== "response") return mapEndpointResult(result) ?? { state: "contract_mismatch" }
-  return parseStatusResponse(result.payload, requestId)
+  return parseStatusResponse(result.payload)
 }
 
 export type SendCommandCentreCommandInput = {
@@ -318,10 +448,11 @@ export type SendCommandCentreCommandInput = {
 }
 
 /**
- * Sends one allowlisted Command Centre command for an owner-authorized device.
- * The FX1 device token stays in the server-to-server request body; it is never
- * part of a return value. Only `verify-device` is permitted and any other
- * command is rejected before a request is signed.
+ * Sends the single allowlisted Command Centre command (`verify-device`). The
+ * FX1 device token stays in the server-to-server request body and is never
+ * part of a return value. The body contains only the fields SHADOWCORE PR #14
+ * accepts; `targetDeviceId` is used for the WHITE HACKER account-scoped check
+ * and is not transmitted because SHADOWCORE rejects unknown fields.
  */
 export async function sendCommandCentreCommand(
   input: SendCommandCentreCommandInput,
@@ -338,22 +469,18 @@ export async function sendCommandCentreCommand(
   const deviceToken = resolved.evaluation.resolved.deviceToken
   if (!deviceToken) return { state: "configuration_error" }
 
-  const commandId = randomUUID()
   const result = await callShadowcoreCommandCentre(
     "commands",
     {
-      version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-      commandId,
-      command: input.command,
       accountId: ownerSession.accountId,
       deviceId: ownerSession.deviceId,
       deviceToken,
-      targetDeviceId: input.targetDeviceId,
+      command: input.command,
     },
     { ...options, ownerSession, env: resolved.env, portalConfig: resolved.portal },
   )
   if (result.state !== "response") return mapEndpointResult(result) ?? { state: "contract_mismatch" }
-  return parseCommandResponse(result.payload, { commandId, command: input.command })
+  return parseCommandResponse(result.payload, input.command)
 }
 
 export type CommandCentreTargetDevice = {

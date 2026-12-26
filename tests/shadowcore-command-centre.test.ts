@@ -14,8 +14,9 @@ import {
 import {
   COMMAND_CENTRE_COMMANDS,
   COMMAND_CENTRE_CONTRACT,
-  COMMAND_CENTRE_OUTCOMES,
-  COMMAND_CENTRE_STATUS_VALUES,
+  COMMAND_CENTRE_FAILURE_STATUS,
+  COMMAND_CENTRE_PHYSICAL_CONNECTIVITY,
+  SHADOWCORE_COMMAND_CENTRE_PR,
   SHADOWCORE_COMMAND_CENTRE_VERSION,
   evaluateCommandCentreReadiness,
   evaluateCommandCentreTarget,
@@ -25,6 +26,7 @@ import {
   type CommandCentreEnvironment,
 } from "../lib/shadowcore-command-centre.ts"
 import { OWNER_REAUTH_HEADER, isFreshAuthPurpose } from "../lib/owner-fresh-auth-shared.ts"
+import { recognizeOwner } from "../lib/owner-identity.ts"
 import { issueOwnerFreshAuthGrant } from "../lib/owner-fresh-auth.ts"
 import {
   ADMIN_COOKIE,
@@ -120,15 +122,35 @@ function verifyAssertion(captured: CapturedRequest, now: number) {
   })
 }
 
-function statusResponseFor(captured: CapturedRequest): Response {
-  const body = JSON.parse(captured.body) as { requestId?: unknown }
-  return Response.json({
-    version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-    requestId: body.requestId,
-    status: "available",
-    commands: ["verify-device"],
-    checkedAt: "2026-12-26T10:00:00.000Z",
-  })
+/** Exact `command-centre/status` response of SHADOWCORE PR #14 (server/commandCentre.ts). */
+function statusResponsePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    overall: "degraded",
+    mind: "unavailable",
+    brain: "unavailable",
+    providers: {
+      deterministic: "available",
+      ollama: "unavailable",
+      gemini: "disabled",
+      openai: "disabled",
+      anthropic: "disabled",
+      cerebras: "disabled",
+      altare: "disabled",
+    },
+    heart: "authorized",
+    device: { enrolled: true, authorized: true },
+    whiteHacker: "authenticated",
+    ear: "unverified",
+    eyes: "unverified",
+    mouth: "unverified",
+    sentinel: "unverified",
+    recent: [{ timestamp: "2026-12-26T10:00:00.000Z", action: "centre:status", outcome: "success" }],
+    ...overrides,
+  }
+}
+
+function statusResponseFor(): Response {
+  return Response.json(statusResponsePayload())
 }
 
 test("command-centre integration is disabled by default and readiness never leaks secrets", () => {
@@ -186,29 +208,59 @@ test("readiness separates not_configured, configuration_error and ready states",
   assert.deepEqual(ready.readiness.missing, [])
 })
 
-test("the proposed contract stays marked unverified with a single permitted command", () => {
-  assert.equal(COMMAND_CENTRE_CONTRACT.verifiedAgainstShadowcore, false)
-  assert.equal(COMMAND_CENTRE_CONTRACT.status, "proposed_unverified")
+test("the contract is aligned with SHADOWCORE PR #14 and permits only verify-device", () => {
+  assert.equal(COMMAND_CENTRE_CONTRACT.verifiedAgainstShadowcore, true)
+  assert.equal(COMMAND_CENTRE_CONTRACT.status, "aligned_with_shadowcore_pr14")
+  assert.equal(COMMAND_CENTRE_CONTRACT.verificationMethod, "source_and_fixture_alignment")
+  assert.equal(COMMAND_CENTRE_CONTRACT.liveBackendVerified, false)
+  assert.equal(COMMAND_CENTRE_CONTRACT.version, SHADOWCORE_COMMAND_CENTRE_VERSION)
+  assert.equal(SHADOWCORE_COMMAND_CENTRE_VERSION, "FX1-COMMAND-CENTRE-V1")
+  assert.deepEqual(COMMAND_CENTRE_CONTRACT.shadowcore, SHADOWCORE_COMMAND_CENTRE_PR)
+  assert.equal(COMMAND_CENTRE_CONTRACT.shadowcore.pullRequest, 14)
+  assert.equal(COMMAND_CENTRE_CONTRACT.shadowcore.commit, "4d2c19d4833c3786f6a5c004acfb1bc5bb4f5714")
   assert.deepEqual([...COMMAND_CENTRE_CONTRACT.authorizedCommands], ["verify-device"])
   assert.deepEqual([...COMMAND_CENTRE_COMMANDS], ["verify-device"])
   assert.equal(COMMAND_CENTRE_CONTRACT.endpoints.status.path, "/api/integrations/white-hacker/v1/command-centre/status")
   assert.equal(COMMAND_CENTRE_CONTRACT.endpoints.commands.path, "/api/integrations/white-hacker/v1/command-centre/commands")
+  assert.equal(COMMAND_CENTRE_CONTRACT.endpoints.status.rateLimitPerMinute, 30)
+  assert.equal(COMMAND_CENTRE_CONTRACT.endpoints.commands.rateLimitPerMinute, 5)
   assert.equal(COMMAND_CENTRE_CONTRACT.ownerScope, "devices:read")
+  assert.equal(COMMAND_CENTRE_CONTRACT.statusPermission, "service:status:read")
+  assert.equal(COMMAND_CENTRE_CONTRACT.physicalConnectivity, "not_verified")
   assert.equal(isCommandCentreCommand("verify-device"), true)
   assert.equal(isCommandCentreCommand("shell-exec"), false)
   assert.equal(isCommandCentreCommand(undefined), false)
   assert.equal(isFreshAuthPurpose("command_centre:verify_device"), true)
 })
 
-test("status probe is signed, owner-asserted, nonce-bound and strictly validated", async () => {
+test("status probe sends the exact PR #14 body and validates the exact response", async () => {
   const now = Date.now()
-  const { fetcher, requests } = captureFetcher((captured) => statusResponseFor(captured))
+  const { fetcher, requests } = captureFetcher(() => statusResponseFor())
   const result = await fetchCommandCentreStatus({ env: BASE_ENV, ownerSession: OWNER_SESSION, fetcher, now: () => now })
   assert.equal(result.state, "verified")
   if (result.state !== "verified") return
-  assert.equal(result.status, "available")
-  assert.deepEqual(result.commands, ["verify-device"])
-  assert.equal(result.checkedAt, "2026-12-26T10:00:00.000Z")
+  assert.equal(result.overall, "degraded")
+  assert.equal(result.mind, "unavailable")
+  assert.equal(result.brain, "unavailable")
+  assert.deepEqual(result.providers, {
+    deterministic: "available",
+    ollama: "unavailable",
+    gemini: "disabled",
+    openai: "disabled",
+    anthropic: "disabled",
+    cerebras: "disabled",
+    altare: "disabled",
+  })
+  assert.equal(result.heart, "authorized")
+  assert.equal(result.whiteHacker, "authenticated")
+  assert.deepEqual(result.components, { ear: "unverified", eyes: "unverified", mouth: "unverified", sentinel: "unverified" })
+  assert.deepEqual(result.device, { enrolled: true, authorized: true })
+  assert.deepEqual(result.recent, [{ timestamp: "2026-12-26T10:00:00.000Z", action: "centre:status", outcome: "success" }])
+  assert.deepEqual(result.verification, {
+    shadowcoreHeartAuthorization: "authorized",
+    deviceCredentialVerification: "verified",
+    physicalConnectivity: "not_verified",
+  })
   assert.equal(requests.length, 1)
 
   const captured = requests[0]
@@ -234,12 +286,12 @@ test("status probe is signed, owner-asserted, nonce-bound and strictly validated
   assert.deepEqual(claims.scopes, ["devices:read"])
   assert.equal(claims.expiresAt - claims.issuedAt, 60)
 
+  // Exact PR #14 allowlist: SHADOWCORE rejects any extra field (including version/requestId).
   const body = JSON.parse(captured.body) as Record<string, unknown>
-  assert.equal(body.version, SHADOWCORE_COMMAND_CENTRE_VERSION)
+  assert.deepEqual(Object.keys(body).sort(), ["accountId", "deviceId", "deviceToken"])
   assert.equal(body.accountId, claims.accountId)
   assert.equal(body.deviceId, claims.deviceId)
   assert.equal(body.deviceToken, DEVICE_TOKEN)
-  assert.equal(typeof body.requestId, "string")
 
   const serializedResult = JSON.stringify(result)
   assert.equal(serializedResult.includes(DEVICE_TOKEN), false)
@@ -249,7 +301,7 @@ test("status probe is signed, owner-asserted, nonce-bound and strictly validated
 
 test("owner assertion expiry and replay are rejected", async () => {
   const now = Date.parse("2026-12-26T10:00:00.000Z")
-  const { fetcher, requests } = captureFetcher((captured) => statusResponseFor(captured))
+  const { fetcher, requests } = captureFetcher(() => statusResponseFor())
   const first = await fetchCommandCentreStatus({ env: BASE_ENV, ownerSession: OWNER_SESSION, fetcher, now: () => now })
   const second = await fetchCommandCentreStatus({ env: BASE_ENV, ownerSession: OWNER_SESSION, fetcher, now: () => now + 1_000 })
   assert.equal(first.state, "verified")
@@ -274,28 +326,41 @@ test("owner assertion expiry and replay are rejected", async () => {
     requiredScope: "devices:read",
     now,
   }), null)
-  // Replayed signature against the second request body.
-  assert.equal(verifyServiceSignature({ ...b, headers: a.headers }), false)
+  // PR #14 bodies carry no request id, so the two status requests have the same
+  // body and differ only by nonce/timestamp. Replay protection therefore relies
+  // on SHADOWCORE's nonce ledger (exercised by the PR #14 fixture test); any
+  // body tampering still breaks the signature.
+  assert.equal(a.body, b.body)
+  assert.equal(verifyServiceSignature({ ...a, body: `${a.body} ` }), false)
 })
 
-test("ADAPTER status contract mismatches and upstream failures map to strict states", async () => {
+test("status contract mismatches and upstream failures map to strict states", async () => {
   const now = Date.now()
-  const mismatchPayloads: Array<(requestId: string) => unknown> = [
-    (requestId) => ({ version: "OTHER", requestId, status: "available", commands: [], checkedAt: null }),
-    () => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId: "different", status: "available", commands: [] }),
-    (requestId) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId, status: "weird", commands: [] }),
-    (requestId) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId, status: "available", commands: "verify-device" }),
-    (requestId) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId, status: "available", commands: [1] }),
-    (requestId) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId, status: "available", commands: [], checkedAt: "not-a-date" }),
-    () => ["not", "an", "object"],
+  const mismatchPayloads: unknown[] = [
+    // Legacy provisional contract shape is rejected (it is not the PR #14 shape).
+    { version: SHADOWCORE_COMMAND_CENTRE_VERSION, requestId: "x", status: "available", commands: ["verify-device"], checkedAt: "2026-12-26T10:00:00.000Z" },
+    statusResponsePayload({ overall: "available" }),
+    statusResponsePayload({ mind: "weird" }),
+    statusResponsePayload({ brain: 7 }),
+    statusResponsePayload({ providers: [] }),
+    statusResponsePayload({ providers: { ollama: "online" } }),
+    statusResponsePayload({ providers: { "bad key": "available" } }),
+    statusResponsePayload({ heart: "denied" }),
+    statusResponsePayload({ whiteHacker: "anonymous" }),
+    statusResponsePayload({ device: { enrolled: true, authorized: false } }),
+    statusResponsePayload({ device: { enrolled: true } }),
+    statusResponsePayload({ ear: "available" }),
+    statusResponsePayload({ sentinel: "unverified", extra: true }),
+    statusResponsePayload({ recent: [{ timestamp: "2026-12-26T10:00:00.000Z", action: "centre:status" }] }),
+    statusResponsePayload({ recent: [{ timestamp: "not-a-date", action: "centre:status", outcome: "success" }] }),
+    statusResponsePayload({ recent: [{ timestamp: "2026-12-26T10:00:00.000Z", action: "centre:status", outcome: "NOT VALID" }] }),
+    statusResponsePayload({ recent: Array.from({ length: 11 }, () => ({ timestamp: "2026-12-26T10:00:00.000Z", action: "centre:status", outcome: "success" })) }),
+    ["not", "an", "object"],
   ]
-  for (const build of mismatchPayloads) {
-    const { fetcher } = captureFetcher((captured) => {
-      const body = JSON.parse(captured.body) as { requestId: string }
-      return Response.json(build(body.requestId))
-    })
+  for (const payload of mismatchPayloads) {
+    const { fetcher } = captureFetcher(() => Response.json(payload as object))
     const result = await fetchCommandCentreStatus({ env: BASE_ENV, ownerSession: OWNER_SESSION, fetcher, now: () => now })
-    assert.equal(result.state, "contract_mismatch")
+    assert.equal(result.state, "contract_mismatch", JSON.stringify(payload).slice(0, 80))
   }
 
   const { fetcher: invalidJson } = captureFetcher(() => new Response("<html>nope</html>", { status: 200 }))
@@ -306,6 +371,7 @@ test("ADAPTER status contract mismatches and upstream failures map to strict sta
     [403, "permission_denied"],
     [404, "endpoint_not_found"],
     [400, "invalid_request"],
+    [426, "configuration_error"],
     [429, "rate_limited"],
     [503, "service_unavailable", { reason: "http_503" }],
     [504, "service_unavailable", { reason: "timeout" }],
@@ -330,11 +396,15 @@ test("ADAPTER status contract mismatches and upstream failures map to strict sta
     await fetchCommandCentreStatus({ env: BASE_ENV, ownerSession: OWNER_SESSION, fetcher: throwsNetwork }),
     { state: "service_unavailable", reason: "network_failure" },
   )
+
+  for (const state of ["contract_mismatch", "authentication_failed", "permission_denied", "service_unavailable", "rate_limited"] as const) {
+    assert.ok(COMMAND_CENTRE_FAILURE_STATUS[state] >= 400)
+  }
 })
 
 test("disabled, unconfigured and owner-session-less status probes send nothing", async () => {
   const now = Date.now()
-  const { fetcher, requests } = captureFetcher((captured) => statusResponseFor(captured))
+  const { fetcher, requests } = captureFetcher(() => statusResponseFor())
   assert.deepEqual(
     await fetchCommandCentreStatus({ env: DISABLED_ENV, ownerSession: OWNER_SESSION, fetcher, now: () => now }),
     { state: "disabled" },
@@ -350,24 +420,12 @@ test("disabled, unconfigured and owner-session-less status probes send nothing",
   assert.equal(requests.length, 0)
 })
 
-test("verify-device command is signed, echoes are validated, reasons are sanitized and tokens are redacted", async () => {
+test("verify-device sends the exact PR #14 body and never claims physical connectivity", async () => {
   const now = Date.now()
-  let capturedCommand: Record<string, unknown> = {}
-  const noisyReason = `device matched\u0000\u001b[31m\n${"x".repeat(300)}`
+  let capturedBody: Record<string, unknown> = {}
   const { fetcher, requests } = captureFetcher((captured) => {
-    const body = JSON.parse(captured.body) as Record<string, unknown>
-    capturedCommand = body
-    return Response.json({
-      version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-      commandId: body.commandId,
-      command: "verify-device",
-      outcome: "verified",
-      verified: true,
-      reason: noisyReason,
-      checkedAt: "2026-12-26T10:05:00.000Z",
-      debug: { deviceToken: DEVICE_TOKEN },
-      raw: { signature: "should-never-surface" },
-    })
+    capturedBody = JSON.parse(captured.body) as Record<string, unknown>
+    return Response.json({ command: "verify-device", verified: true })
   })
 
   const result = await sendCommandCentreCommand(
@@ -377,12 +435,12 @@ test("verify-device command is signed, echoes are validated, reasons are sanitiz
   assert.equal(result.state, "accepted")
   if (result.state !== "accepted") return
   assert.equal(result.command, "verify-device")
-  assert.equal(result.outcome, "verified")
   assert.equal(result.verified, true)
-  assert.equal(result.checkedAt, "2026-12-26T10:05:00.000Z")
-  assert.ok(result.reason)
-  assert.equal(/[\u0000-\u001f\u007f]/.test(result.reason ?? ""), false)
-  assert.ok((result.reason ?? "").length <= 120)
+  assert.deepEqual(result.verification, {
+    shadowcoreHeartAuthorization: "authorized",
+    deviceCredentialVerification: "verified",
+    physicalConnectivity: COMMAND_CENTRE_PHYSICAL_CONNECTIVITY,
+  })
 
   assert.equal(requests.length, 1)
   const request = requests[0]
@@ -392,18 +450,17 @@ test("verify-device command is signed, echoes are validated, reasons are sanitiz
   const claims = verifyAssertion(request, now)
   assert.ok(claims)
   assert.equal(claims.deviceId, FX1_DEVICE_ID)
-  assert.equal(capturedCommand.version, SHADOWCORE_COMMAND_CENTRE_VERSION)
-  assert.equal(capturedCommand.command, "verify-device")
-  assert.equal(capturedCommand.commandId, result.commandId)
-  assert.equal(capturedCommand.accountId, ACCOUNT_ID)
-  assert.equal(capturedCommand.deviceId, FX1_DEVICE_ID)
-  assert.equal(capturedCommand.deviceToken, DEVICE_TOKEN)
-  assert.equal(capturedCommand.targetDeviceId, LOCAL_DEVICE_ID)
+
+  // Exact PR #14 allowlist: no version, commandId or targetDeviceId are transmitted.
+  assert.deepEqual(Object.keys(capturedBody).sort(), ["accountId", "command", "deviceId", "deviceToken"])
+  assert.equal(capturedBody.command, "verify-device")
+  assert.equal(capturedBody.accountId, ACCOUNT_ID)
+  assert.equal(capturedBody.deviceId, FX1_DEVICE_ID)
+  assert.equal(capturedBody.deviceToken, DEVICE_TOKEN)
 
   const serialized = JSON.stringify(result)
   assert.equal(serialized.includes(DEVICE_TOKEN), false)
-  assert.equal(serialized.includes("should-never-surface"), false)
-  assert.equal(serialized.includes("debug"), false)
+  assert.equal(serialized.includes(LOCAL_DEVICE_ID), false)
   assert.equal(serialized.includes("BEGIN PRIVATE KEY"), false)
 })
 
@@ -433,26 +490,25 @@ test("command allowlist and target validation reject requests before anything is
   assert.equal(calls, 0)
 })
 
-test("command responses with mismatched echoes or invalid fields are contract mismatches", async () => {
-  const badResponses: Array<(body: Record<string, unknown>) => Record<string, unknown>> = [
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: "other", command: body.command, outcome: "verified", verified: true }),
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: body.commandId, command: "other-command", outcome: "verified", verified: true }),
-    (body) => ({ version: "OTHER", commandId: body.commandId, command: body.command, outcome: "verified", verified: true }),
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: body.commandId, command: body.command, outcome: "maybe", verified: true }),
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: body.commandId, command: body.command, outcome: "verified", verified: "yes" }),
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: body.commandId, command: body.command, outcome: "verified", verified: true, reason: 7 }),
-    (body) => ({ version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: body.commandId, command: body.command, outcome: "verified", verified: true, checkedAt: "nope" }),
+test("command responses outside the exact PR #14 shape are contract mismatches", async () => {
+  const badResponses: unknown[] = [
+    // Legacy provisional shape.
+    { version: SHADOWCORE_COMMAND_CENTRE_VERSION, commandId: "x", command: "verify-device", outcome: "verified", verified: true, reason: "ok", checkedAt: "2026-12-26T10:05:00.000Z" },
+    { command: "other-command", verified: true },
+    { command: "verify-device", verified: false },
+    { command: "verify-device", verified: "yes" },
+    { command: "verify-device", verified: true, reason: "ok" },
+    { command: "verify-device" },
+    { verified: true },
+    ["verify-device", true],
   ]
-  for (const build of badResponses) {
-    const { fetcher } = captureFetcher((captured) => {
-      const body = JSON.parse(captured.body) as Record<string, unknown>
-      return Response.json(build(body))
-    })
+  for (const payload of badResponses) {
+    const { fetcher } = captureFetcher(() => Response.json(payload as object))
     const result = await sendCommandCentreCommand(
       { command: "verify-device", targetDeviceId: LOCAL_DEVICE_ID, ownerSession: OWNER_SESSION },
       { env: BASE_ENV, fetcher },
     )
-    assert.equal(result.state, "contract_mismatch")
+    assert.equal(result.state, "contract_mismatch", JSON.stringify(payload).slice(0, 80))
   }
 
   const { fetcher: forbidden } = captureFetcher(() => new Response("{}", { status: 403 }))
@@ -471,32 +527,6 @@ test("command responses with mismatched echoes or invalid fields are contract mi
     ),
     { state: "endpoint_not_found" },
   )
-
-  assert.ok(COMMAND_CENTRE_OUTCOMES.includes("verified"))
-  assert.ok(COMMAND_CENTRE_STATUS_VALUES.includes("available"))
-
-  // Accepted non-verified outcomes are surfaced verbatim (bounded) without inflating them.
-  const { fetcher: rejected } = captureFetcher((captured) => {
-    const body = JSON.parse(captured.body) as Record<string, unknown>
-    return Response.json({
-      version: SHADOWCORE_COMMAND_CENTRE_VERSION,
-      commandId: body.commandId,
-      command: "verify-device",
-      outcome: "rejected",
-      verified: false,
-      reason: "device credential not recognised",
-    })
-  })
-  const rejectedResult = await sendCommandCentreCommand(
-    { command: "verify-device", targetDeviceId: LOCAL_DEVICE_ID, ownerSession: OWNER_SESSION },
-    { env: BASE_ENV, fetcher: rejected },
-  )
-  assert.equal(rejectedResult.state, "accepted")
-  if (rejectedResult.state === "accepted") {
-    assert.equal(rejectedResult.outcome, "rejected")
-    assert.equal(rejectedResult.verified, false)
-    assert.equal(rejectedResult.reason, "device credential not recognised")
-  }
 })
 
 test("HEART permission checks require devices:read and carry a matching owner assertion", async () => {
@@ -558,6 +588,22 @@ test("command targets stay account-scoped and require an active owner-authorized
   }
 })
 
+test("owner recognition fails closed for a non-owner or expired session", () => {
+  const now = Date.now()
+  const notOwner = recognizeOwner({
+    now,
+    session: { email: "impostor@example.test", reference: SESSION_REF, expiresAt: now + 60_000, deviceId: null },
+  })
+  assert.equal(notOwner.recognized, false)
+  assert.equal(notOwner.state, "not_owner")
+  const expired = recognizeOwner({
+    now,
+    session: { email: OWNER_EMAIL, reference: SESSION_REF, expiresAt: now - 1_000, deviceId: null },
+  })
+  assert.equal(expired.recognized, false)
+  assert.equal(expired.state, "session_expired")
+})
+
 function request(path: string, init: { method?: string; headers?: Record<string, string>; body?: string; cookie?: string } = {}) {
   return new NextRequest(`${ORIGIN}${path}`, {
     method: init.method ?? "GET",
@@ -588,7 +634,7 @@ test("command-centre routes reject anonymous and cross-origin callers", async ()
   assert.equal(crossOriginPost.status, 403)
 })
 
-test("disabled-by-default portal GET reports the unverified contract without calling SHADOWCORE", async () => {
+test("disabled-by-default portal GET reports the aligned contract without calling SHADOWCORE", async () => {
   const token = await createAdminSession(OWNER_EMAIL)
   const originalFetch = globalThis.fetch
   let fetchCalls = 0
@@ -604,8 +650,10 @@ test("disabled-by-default portal GET reports the unverified contract without cal
     assert.deepEqual(body.permittedCommands, ["verify-device"])
     assert.equal(body.ownerScope, "devices:read")
     const contract = body.contract as Record<string, unknown>
-    assert.equal(contract.verifiedAgainstShadowcore, false)
-    assert.equal(contract.status, "proposed_unverified")
+    assert.equal(contract.verifiedAgainstShadowcore, true)
+    assert.equal(contract.status, "aligned_with_shadowcore_pr14")
+    assert.equal(contract.liveBackendVerified, false)
+    assert.equal(contract.physicalConnectivity, "not_verified")
     const serialized = JSON.stringify(body)
     assert.equal(serialized.includes("BEGIN PRIVATE KEY"), false)
     assert.equal(serialized.includes(DEVICE_TOKEN), false)
@@ -615,11 +663,11 @@ test("disabled-by-default portal GET reports the unverified contract without cal
   }
 })
 
-test("enabled portal GET performs one signed status probe and returns a sanitized verified state", async () => {
+test("enabled portal GET performs one signed status probe and returns the sanitized PR #14 snapshot", async () => {
   const token = await createAdminSession(OWNER_EMAIL)
   const originalFetch = globalThis.fetch
   const originalFlag = process.env.SHADOWCORE_COMMAND_CENTRE_ENABLED
-  const { fetcher, requests } = captureFetcher((captured) => statusResponseFor(captured))
+  const { fetcher, requests } = captureFetcher(() => statusResponseFor())
   process.env.SHADOWCORE_COMMAND_CENTRE_ENABLED = "true"
   globalThis.fetch = fetcher
   try {
@@ -628,13 +676,21 @@ test("enabled portal GET performs one signed status probe and returns a sanitize
     const body = await response.json() as {
       enabled: boolean
       state: string
-      status: { state: string; status: string; commands: string[] } | null
+      status: {
+        state: string
+        overall: string
+        heart: string
+        device: { enrolled: boolean; authorized: boolean }
+        verification: { physicalConnectivity: string }
+      } | null
     }
     assert.equal(body.enabled, true)
     assert.equal(body.state, "verified")
     assert.equal(body.status?.state, "verified")
-    assert.equal(body.status?.status, "available")
-    assert.deepEqual(body.status?.commands, ["verify-device"])
+    assert.equal(body.status?.overall, "degraded")
+    assert.equal(body.status?.heart, "authorized")
+    assert.deepEqual(body.status?.device, { enrolled: true, authorized: true })
+    assert.equal(body.status?.verification.physicalConnectivity, "not_verified")
     assert.equal(requests.length, 1)
     assert.equal(requests[0].url.pathname, "/api/integrations/white-hacker/v1/command-centre/status")
     assert.equal(verifyServiceSignature(requests[0]), true)
