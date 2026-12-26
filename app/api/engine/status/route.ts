@@ -5,6 +5,7 @@ import {
   DEFAULT_ENGINE_URL,
   evaluateShadowcoreConfig,
   isLoopbackHostname,
+  isTrustedEngineOrigin,
 } from "../../../../lib/shadowcore-config.ts"
 import { readPortalShadowcoreConfig } from "../../../../lib/shadowcore-config-store.ts"
 
@@ -41,6 +42,13 @@ function diagnoseTarget(
     origin = new URL(engineUrl || DEFAULT_ENGINE_URL)
   } catch {
     return { ok: false, code: "engine_url_invalid", detail: "The configured engine URL is not a valid absolute URL." }
+  }
+  if (!isTrustedEngineOrigin(origin)) {
+    return {
+      ok: false,
+      code: "engine_url_invalid",
+      detail: "The engine origin is not a loopback host or an HTTPS origin listed in FX1_ENGINE_TRUSTED_ORIGINS. The engine token was not sent.",
+    }
   }
   const local = isLoopbackHostname(origin.hostname)
   if (local && deployed) {

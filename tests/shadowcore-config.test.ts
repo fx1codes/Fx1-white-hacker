@@ -7,6 +7,8 @@ import {
   decryptPortalShadowcoreValues,
   encryptPortalShadowcoreValues,
   evaluateShadowcoreConfig,
+  isTrustedEngineOrigin,
+  parseEngineTrustedOrigins,
   pickPortalShadowcoreValues,
   validateShadowcoreConfigField,
 } from "../lib/shadowcore-config.ts"
@@ -83,6 +85,74 @@ test("invalid values are reported per field with sanitized issues", () => {
     assert.equal(result.ok, false, `${entry.field} should reject ${entry.value.slice(0, 24)}`)
     if (!result.ok) assert.match(result.issue, entry.pattern)
   }
+})
+
+test("HTTPS engine origins are accepted only when explicitly allowlisted; loopback stays local", () => {
+  const env = validEnv()
+
+  const rejected = evaluateShadowcoreConfig({ ...env, FX1_ENGINE_URL: "https://engine.example.test" }, {})
+  assert.equal(rejected.invalid.includes("engineUrl"), true)
+  assert.equal(rejected.resolved.engineUrl, DEFAULT_ENGINE_URL)
+  const rejectedCheck = rejected.checks.find((check) => check.field === "engineUrl")
+  assert.match(rejectedCheck?.issue ?? "", /FX1_ENGINE_TRUSTED_ORIGINS/)
+
+  const allowed = evaluateShadowcoreConfig(
+    {
+      ...env,
+      FX1_ENGINE_URL: "https://engine.example.test",
+      FX1_ENGINE_TRUSTED_ORIGINS: "https://other.example.test https://engine.example.test",
+    },
+    {},
+  )
+  assert.equal(allowed.invalid.length, 0)
+  assert.equal(allowed.resolved.engineUrl, "https://engine.example.test")
+
+  const loopback = evaluateShadowcoreConfig({ ...env, FX1_ENGINE_URL: "http://127.0.0.1:8765" }, {})
+  assert.equal(loopback.invalid.length, 0)
+  assert.equal(loopback.resolved.engineUrl, "http://127.0.0.1:8765")
+
+  const portalRejected = evaluateShadowcoreConfig(env, { engineUrl: "https://engine.example.test" })
+  assert.equal(portalRejected.invalid.includes("engineUrl"), true)
+
+  const portalAllowed = evaluateShadowcoreConfig(
+    { ...env, FX1_ENGINE_TRUSTED_ORIGINS: "https://engine.example.test" },
+    { engineUrl: "https://engine.example.test" },
+  )
+  assert.equal(portalAllowed.invalid.length, 0)
+  assert.equal(portalAllowed.resolved.engineUrl, "https://engine.example.test")
+})
+
+test("the engine allowlist accepts only bare HTTPS or loopback origins", () => {
+  const origins = parseEngineTrustedOrigins({
+    NODE_ENV: "production",
+    FX1_ENGINE_TRUSTED_ORIGINS: [
+      "https://engine.example.test",
+      "https://engine.example.test/path",
+      "https://user:pass@engine.example.test",
+      "https://engine.example.test?query=1",
+      "https://engine.example.test#fragment",
+      "http://engine.example.test",
+      "http://127.0.0.1:8765",
+      "http://localhost:9000",
+      "*",
+      "not-a-url",
+    ].join(","),
+  })
+  assert.deepEqual([...origins].sort(), [
+    "http://127.0.0.1:8765",
+    "http://localhost:9000",
+    "https://engine.example.test",
+  ])
+
+  const env = { NODE_ENV: "production", FX1_ENGINE_TRUSTED_ORIGINS: "https://engine.example.test" }
+  assert.equal(isTrustedEngineOrigin("https://engine.example.test", env), true)
+  assert.equal(isTrustedEngineOrigin("https://engine.example.test/", env), true)
+  assert.equal(isTrustedEngineOrigin("https://other.example.test", env), false)
+  assert.equal(isTrustedEngineOrigin("https://user:pass@engine.example.test", env), false)
+  assert.equal(isTrustedEngineOrigin("http://127.0.0.1:8765", env), true)
+  assert.equal(isTrustedEngineOrigin("http://localhost:8765", env), true)
+  assert.equal(isTrustedEngineOrigin("http://engine.example.test", env), false)
+  assert.equal(isTrustedEngineOrigin("not-a-url", env), false)
 })
 
 test("loopback HTTP requires both NODE_ENV=development and the explicit opt-in", () => {

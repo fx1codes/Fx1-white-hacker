@@ -27,6 +27,44 @@ function isAllowedPath(method: string, path: string[]): boolean {
   return false
 }
 
+const MIN_ASSESSMENT_SCOPE_LENGTH = 10
+const MAX_ASSESSMENT_SCOPE_LENGTH = 500
+
+type AssessmentAttestation = { ok: true } | { ok: false; detail: string }
+
+/**
+ * Domain assessment is an active action against a third-party domain. The
+ * endpoint itself refuses to forward a request unless the caller explicitly
+ * attested authorization and confirmed the assessment scope, rather than
+ * relying on the engine (or hard-coded defaults) to enforce it.
+ */
+function validateAssessmentAttestation(rawBody: string): AssessmentAttestation {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawBody)
+  } catch {
+    return { ok: false, detail: "Assessment request must be a JSON object." }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, detail: "Assessment request must be a JSON object." }
+  }
+  const record = parsed as Record<string, unknown>
+  if (record.authorized !== true) {
+    return { ok: false, detail: "Domain ownership or authorization is required." }
+  }
+  if (record.confirm_assessment !== true) {
+    return { ok: false, detail: "Confirm the assessment before running it." }
+  }
+  const scope = typeof record.scope === "string" ? record.scope.replace(/\s+/g, " ").trim() : ""
+  if (scope.length < MIN_ASSESSMENT_SCOPE_LENGTH || scope.length > MAX_ASSESSMENT_SCOPE_LENGTH) {
+    return { ok: false, detail: "Provide a specific assessment scope." }
+  }
+  if (typeof record.domain !== "string" || record.domain.trim().length < 3) {
+    return { ok: false, detail: "Enter a valid domain name." }
+  }
+  return { ok: true }
+}
+
 async function proxy(request: NextRequest, context: RouteContext) {
   if (!isTrustedRequestOrigin(request)) {
     return NextResponse.json({ detail: "Same-origin requests only." }, { status: 403 })
@@ -42,14 +80,6 @@ async function proxy(request: NextRequest, context: RouteContext) {
   const { path } = await context.params
   if (!isAllowedPath(request.method, path)) {
     return NextResponse.json({ detail: "Email security route not found." }, { status: 404 })
-  }
-
-  const token = process.env.FX1_LOCAL_API_TOKEN
-  if (!token || token.toLowerCase().startsWith("replace-with-")) {
-    return NextResponse.json(
-      { detail: "The local engine token is not configured in the server environment." },
-      { status: 503 },
-    )
   }
 
   let body: string | undefined
@@ -94,6 +124,20 @@ async function proxy(request: NextRequest, context: RouteContext) {
     if (!body) {
       return NextResponse.json({ detail: "A request body is required." }, { status: 400 })
     }
+    if (path.length === 2 && path[0] === "domains" && path[1] === "assess") {
+      const attestation = validateAssessmentAttestation(body)
+      if (!attestation.ok) {
+        return NextResponse.json({ detail: attestation.detail }, { status: 400 })
+      }
+    }
+  }
+
+  const token = process.env.FX1_LOCAL_API_TOKEN
+  if (!token || token.toLowerCase().startsWith("replace-with-")) {
+    return NextResponse.json(
+      { detail: "The local engine token is not configured in the server environment." },
+      { status: 503 },
+    )
   }
 
   const query = path[0] === "reports" ? request.nextUrl.searchParams.toString() : ""

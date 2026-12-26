@@ -61,6 +61,7 @@ export const SHADOWCORE_MANDATORY_PERMISSIONS = ["service:verify", "service:stat
 export const DEFAULT_REQUESTED_PERMISSIONS: readonly string[] = [...SHADOWCORE_REQUESTABLE_PERMISSIONS]
 
 export const DEFAULT_ENGINE_URL = "http://127.0.0.1:8765"
+export const ENGINE_TRUSTED_ORIGINS_ENV = "FX1_ENGINE_TRUSTED_ORIGINS"
 
 export type ShadowcoreConfigField =
   | "origin"
@@ -86,6 +87,7 @@ export type ShadowcoreConfigEnvironment = {
   FX1_DEVICE_TOKEN?: string
   FX1_ACCOUNT_ID?: string
   FX1_ENGINE_URL?: string
+  FX1_ENGINE_TRUSTED_ORIGINS?: string
   FX1_LOCAL_API_TOKEN?: string
 }
 
@@ -228,8 +230,8 @@ export const SHADOWCORE_CONFIG_FIELDS: readonly FieldSpec[] = [
     group: "local-engine",
     required: false,
     secret: false,
-    formatHint: "HTTPS origin, or loopback HTTP such as http://127.0.0.1:8765. Defaults to http://127.0.0.1:8765.",
-    usedFor: "Server-side health check of the optional Local Python engine.",
+    formatHint: "Loopback HTTP such as http://127.0.0.1:8765 (default), or an HTTPS origin explicitly listed in FX1_ENGINE_TRUSTED_ORIGINS. Arbitrary origins are rejected so the engine token is never sent to them.",
+    usedFor: "Server-side health check of the optional Local Python engine; the bearer token is only sent to this pinned origin.",
   },
   {
     field: "localEngineToken",
@@ -255,6 +257,68 @@ function text(value: unknown): string {
 
 export function isLoopbackHostname(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1"
+}
+
+/**
+ * Parses the explicit allowlist of HTTPS engine origins. Entries must be bare
+ * origins (no credentials, path, query or fragment) and HTTPS, except for
+ * loopback HTTP origins which are inherently local to the engine host.
+ */
+export function parseEngineTrustedOrigins(env: ShadowcoreConfigEnvironment = process.env): Set<string> {
+  const origins = new Set<string>()
+  for (const entry of text(env.FX1_ENGINE_TRUSTED_ORIGINS).split(/[,\s]+/)) {
+    if (!entry) continue
+    let url: URL
+    try {
+      url = new URL(entry)
+    } catch {
+      continue
+    }
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) continue
+    if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostname(url.hostname))) {
+      origins.add(url.origin)
+    }
+  }
+  return origins
+}
+
+/**
+ * True only for the local loopback engine or an HTTPS origin that the operator
+ * explicitly allowlisted. This is the choke point that decides whether
+ * FX1_LOCAL_API_TOKEN may be attached to an outbound engine request.
+ */
+export function isTrustedEngineOrigin(value: URL | string, env: ShadowcoreConfigEnvironment = process.env): boolean {
+  let url: URL
+  try {
+    url = typeof value === "string" ? new URL(value) : value
+  } catch {
+    return false
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return false
+  if (url.protocol === "http:" && isLoopbackHostname(url.hostname)) return true
+  if (url.protocol !== "https:") return false
+  return parseEngineTrustedOrigins(env).has(url.origin)
+}
+
+function parseEngineUrl(value: string, trustedOrigins: ReadonlySet<string>): { url: URL } | { issue: string } {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return { issue: "Must be an absolute URL such as http://127.0.0.1:8765 or an allowlisted HTTPS origin." }
+  }
+  if (url.username || url.password) return { issue: "The engine URL must not contain credentials." }
+  if (url.pathname !== "/" || url.search || url.hash) {
+    return { issue: "Use the engine origin only (no path, query string or fragment)." }
+  }
+  if (url.protocol === "http:" && isLoopbackHostname(url.hostname)) return { url }
+  if (url.protocol !== "https:") {
+    return { issue: "Must be an HTTPS origin or a loopback HTTP origin (for example http://127.0.0.1:8765)." }
+  }
+  if (!trustedOrigins.has(url.origin)) {
+    return { issue: `HTTPS engine origins must be listed in ${ENGINE_TRUSTED_ORIGINS_ENV}.` }
+  }
+  return { url }
 }
 
 type FieldValidation =
@@ -302,6 +366,7 @@ function validateField(
   field: ShadowcoreConfigField,
   rawValue: unknown,
   allowLoopbackHttp: boolean,
+  engineTrustedOrigins: ReadonlySet<string>,
 ): FieldValidation {
   switch (field) {
     case "origin": {
@@ -355,10 +420,8 @@ function validateField(
     case "engineUrl": {
       const value = text(rawValue)
       if (!value) return { ok: true, normalized: "" }
-      const parsed = parseOrigin(value, true)
-      return "issue" in parsed
-        ? { ok: false, issue: "Must be an HTTPS origin or a loopback HTTP origin (for example http://127.0.0.1:8765)." }
-        : { ok: true, normalized: value }
+      const parsed = parseEngineUrl(value, engineTrustedOrigins)
+      return "issue" in parsed ? { ok: false, issue: parsed.issue } : { ok: true, normalized: value }
     }
     case "localEngineToken": {
       const value = text(rawValue)
@@ -378,7 +441,7 @@ export function validateShadowcoreConfigField(
   env: ShadowcoreConfigEnvironment = process.env,
 ): { ok: true } | { ok: false; issue: string } {
   const allowLoopbackHttp = text(env.SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV).toLowerCase() === "true"
-  const result = validateField(field, value, allowLoopbackHttp)
+  const result = validateField(field, value, allowLoopbackHttp, parseEngineTrustedOrigins(env))
   return result.ok ? { ok: true } : { ok: false, issue: result.issue }
 }
 
@@ -423,6 +486,7 @@ export function evaluateShadowcoreConfig(
     : portal.allowInsecureLocalDev === true
   // Loopback HTTP is valid only for development; NODE_ENV is always environment-controlled.
   const allowLoopbackHttp = allowInsecureLocalDev && env.NODE_ENV === "development"
+  const engineTrustedOrigins = parseEngineTrustedOrigins(env)
 
   const checks: ShadowcoreConfigCheck[] = SHADOWCORE_CONFIG_FIELDS.map((spec) => {
     const envRaw = envValue(env, spec.field)
@@ -463,7 +527,7 @@ export function evaluateShadowcoreConfig(
         secret: spec.secret,
       }
     }
-    const result = validateField(spec.field, raw, allowLoopbackHttp)
+    const result = validateField(spec.field, raw, allowLoopbackHttp, engineTrustedOrigins)
     return {
       field: spec.field,
       envName: spec.envName,

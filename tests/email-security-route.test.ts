@@ -133,6 +133,110 @@ test("POST rejects non-JSON request bodies", async () => {
   assert.deepEqual(await response.json(), { detail: "JSON content is required." })
 })
 
+test("POST domains/assess requires explicit authorization, confirmation and scope before contacting the engine", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  let fetchCalled = false
+  global.fetch = async () => {
+    fetchCalled = true
+    return new Response()
+  }
+  const cookie = await adminCookie()
+  const send = (body: unknown) =>
+    POST(
+      createRequest("POST", "http://localhost:3000/api/email-security/domains/assess", {
+        headers: {
+          origin: "http://localhost:3000",
+          "content-type": "application/json",
+          cookie,
+        },
+        body: JSON.stringify(body),
+      }),
+      routeContext(["domains", "assess"]),
+    )
+
+  const missingAuthorization = await send({
+    domain: "example.com",
+    scope: "Authorized mail gateway review",
+    confirm_assessment: true,
+  })
+  assert.equal(missingAuthorization.status, 400)
+  assert.match((await missingAuthorization.json()).detail, /authorization/i)
+
+  const stringAuthorization = await send({
+    domain: "example.com",
+    scope: "Authorized mail gateway review",
+    authorized: "true",
+    confirm_assessment: true,
+  })
+  assert.equal(stringAuthorization.status, 400)
+
+  const missingConfirmation = await send({
+    domain: "example.com",
+    scope: "Authorized mail gateway review",
+    authorized: true,
+    confirm_assessment: false,
+  })
+  assert.equal(missingConfirmation.status, 400)
+  assert.match((await missingConfirmation.json()).detail, /Confirm the assessment/)
+
+  const shortScope = await send({
+    domain: "example.com",
+    scope: "short",
+    authorized: true,
+    confirm_assessment: true,
+  })
+  assert.equal(shortScope.status, 400)
+  assert.match((await shortScope.json()).detail, /assessment scope/)
+
+  const missingDomain = await send({
+    domain: "",
+    scope: "Authorized mail gateway review",
+    authorized: true,
+    confirm_assessment: true,
+  })
+  assert.equal(missingDomain.status, 400)
+
+  assert.equal(fetchCalled, false)
+})
+
+test("POST domains/assess forwards the attested scope and authorization to the engine", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  const fetchCalls: Array<{ input: string; init?: RequestInit }> = []
+  global.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls.push({ input: String(input), init })
+    return new Response(JSON.stringify({ record_id: "record-1", scope: "Authorized mail gateway review", authorization_confirmed: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  }
+  const requestBody = {
+    domain: "example.com",
+    scope: "Authorized mail gateway review",
+    authorized: true,
+    confirm_assessment: true,
+    dkim_selectors: ["selector1"],
+  }
+
+  const response = await POST(
+    createRequest("POST", "http://localhost:3000/api/email-security/domains/assess", {
+      headers: {
+        origin: "http://localhost:3000",
+        "content-type": "application/json",
+        cookie: await adminCookie(),
+      },
+      body: JSON.stringify(requestBody),
+    }),
+    routeContext(["domains", "assess"]),
+  )
+
+  assert.equal(response.status, 200)
+  assert.equal(fetchCalls.length, 1)
+  assert.match(fetchCalls[0].input, /\/api\/v1\/email-security\/domains\/assess$/)
+  assert.deepEqual(JSON.parse(String(fetchCalls[0].init?.body)), requestBody)
+  const headers = fetchCalls[0].init?.headers as Record<string, string>
+  assert.match(headers.Authorization, /^Bearer\s+/)
+})
+
 test("GET rejects unknown paths", async () => {
   process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
 

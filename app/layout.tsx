@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next"
+import { connection } from "next/server"
 import { Geist, Geist_Mono } from "next/font/google"
 import { Analytics } from "@vercel/analytics/next"
 import "./globals.css"
@@ -13,6 +14,8 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 }
 
+export const instant = false
+
 export const viewport: Viewport = {
   themeColor: "#050a1c",
   colorScheme: "dark",
@@ -20,7 +23,9 @@ export const viewport: Viewport = {
   initialScale: 1,
 }
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  // Per-request CSP nonces are applied during dynamic rendering; static pages cannot carry them.
+  await connection()
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} bg-background font-sans`} suppressHydrationWarning>
       <body className="bg-background text-foreground antialiased">

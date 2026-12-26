@@ -12,6 +12,7 @@ const ORIGINAL_FETCH = global.fetch
 const ORIGINAL_VERCEL = process.env.VERCEL
 const ORIGINAL_VERCEL_ENV = process.env.VERCEL_ENV
 const ORIGINAL_ENGINE_URL = process.env.FX1_ENGINE_URL
+const ORIGINAL_TRUSTED_ORIGINS = process.env.FX1_ENGINE_TRUSTED_ORIGINS
 const TEST_SESSION_SECRET = "test-session-secret-that-is-at-least-32-characters"
 const TEST_ADMIN_EMAIL = "fx1faucet@gmail.com"
 
@@ -50,6 +51,8 @@ test.afterEach(() => {
   else process.env.VERCEL_ENV = ORIGINAL_VERCEL_ENV
   if (ORIGINAL_ENGINE_URL === undefined) delete process.env.FX1_ENGINE_URL
   else process.env.FX1_ENGINE_URL = ORIGINAL_ENGINE_URL
+  if (ORIGINAL_TRUSTED_ORIGINS === undefined) delete process.env.FX1_ENGINE_TRUSTED_ORIGINS
+  else process.env.FX1_ENGINE_TRUSTED_ORIGINS = ORIGINAL_TRUSTED_ORIGINS
 })
 
 test("engine status rejects requests without an admin session", async () => {
@@ -148,9 +151,10 @@ test("engine status explains that Vercel cannot host the loopback engine", async
   assert.equal(fetchCalled, false)
 })
 
-test("engine status supports an explicitly configured HTTPS runtime", async () => {
+test("engine status supports an explicitly allowlisted HTTPS runtime", async () => {
   process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
   process.env.FX1_ENGINE_URL = "https://engine.example.test"
+  process.env.FX1_ENGINE_TRUSTED_ORIGINS = "https://other.example.test, https://engine.example.test"
   const fetchCalls: string[] = []
   global.fetch = async (input: RequestInfo | URL) => {
     fetchCalls.push(String(input))
@@ -162,6 +166,63 @@ test("engine status supports an explicitly configured HTTPS runtime", async () =
   assert.equal(response.status, 200)
   assert.equal(response.headers.get("x-fx1-engine-runtime"), "external")
   assert.deepEqual(fetchCalls, ["https://engine.example.test/api/v1/health"])
+})
+
+test("engine status never sends the token to an HTTPS origin outside the allowlist", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  process.env.FX1_ENGINE_URL = "https://attacker.example.test"
+  delete process.env.FX1_ENGINE_TRUSTED_ORIGINS
+  let fetchCalled = false
+  global.fetch = async () => {
+    fetchCalled = true
+    return new Response()
+  }
+
+  const response = await GET(createRequest(await adminCookie()))
+  const body = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.equal(body.code, "engine_url_invalid")
+  assert.match(body.detail, /FX1_ENGINE_TRUSTED_ORIGINS/)
+  assert.equal(fetchCalled, false)
+  assert.equal(JSON.stringify(body).includes("local-test-token"), false)
+})
+
+test("engine status rejects an HTTPS origin that is not in the configured allowlist", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  process.env.FX1_ENGINE_URL = "https://engine.example.test"
+  process.env.FX1_ENGINE_TRUSTED_ORIGINS = "https://other.example.test"
+  let fetchCalled = false
+  global.fetch = async () => {
+    fetchCalled = true
+    return new Response()
+  }
+
+  const response = await GET(createRequest(await adminCookie()))
+  const body = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.equal(body.code, "engine_url_invalid")
+  assert.match(body.detail, /FX1_ENGINE_TRUSTED_ORIGINS/)
+  assert.equal(fetchCalled, false)
+})
+
+test("engine status ignores malformed or over-broad allowlist entries", async () => {
+  process.env.FX1_LOCAL_API_TOKEN = "local-test-token"
+  process.env.FX1_ENGINE_URL = "https://engine.example.test"
+  process.env.FX1_ENGINE_TRUSTED_ORIGINS = "https://engine.example.test/path, https://user:pass@engine.example.test, https://engine.example.test?x=1, *"
+  let fetchCalled = false
+  global.fetch = async () => {
+    fetchCalled = true
+    return new Response()
+  }
+
+  const response = await GET(createRequest(await adminCookie()))
+  const body = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.equal(body.code, "engine_url_invalid")
+  assert.equal(fetchCalled, false)
 })
 
 test("engine status distinguishes rejection and unreachable outcomes", async () => {

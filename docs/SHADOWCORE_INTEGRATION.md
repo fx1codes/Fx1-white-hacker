@@ -136,13 +136,13 @@ Revocations are written locally first (`fx1_shadowcore_revocations`), deduplicat
 
 ## Local Python engine
 
-The engine (`python -m engine`) binds to `127.0.0.1:8765` and is optional — nothing in the SHADOWCORE channel depends on it. `/api/engine/status` performs the bearer-authenticated health check against `FX1_ENGINE_URL` (default `http://127.0.0.1:8765`, HTTPS for an external runtime) using `FX1_LOCAL_API_TOKEN`, both of which may also be stored in the encrypted portal store. Failures return a diagnosis code instead of a bare "unavailable":
+The engine (`python -m engine`) binds to `127.0.0.1:8765` and is optional — nothing in the SHADOWCORE channel depends on it. `/api/engine/status` performs the bearer-authenticated health check against `FX1_ENGINE_URL` (default `http://127.0.0.1:8765`, or an HTTPS origin explicitly listed in `FX1_ENGINE_TRUSTED_ORIGINS` for an external runtime) using `FX1_LOCAL_API_TOKEN`, both of which may also be stored in the encrypted portal store. The engine URL is pinned to the loopback host or that explicit trusted-origin allowlist; `FX1_LOCAL_API_TOKEN` is never sent to an arbitrary HTTPS origin. Changing the engine URL or token is a sensitive owner operation that requires fresh re-authorization, and is audited. Failures return a diagnosis code instead of a bare "unavailable":
 
 | Code | Meaning |
 | --- | --- |
 | `engine_token_missing` | `FX1_LOCAL_API_TOKEN` is not configured. |
 | `engine_token_invalid` | The token is a placeholder or fails the format check. |
-| `engine_url_invalid` | `FX1_ENGINE_URL` is not an HTTPS origin or loopback HTTP origin. |
+| `engine_url_invalid` | `FX1_ENGINE_URL` is not a loopback origin or an HTTPS origin in `FX1_ENGINE_TRUSTED_ORIGINS`. |
 | `external_runtime_required` | The configured origin is loopback but the app is running on Vercel, which cannot host the process. |
 | `engine_auth_rejected` | The engine rejected the configured bearer token. |
 | `engine_unreachable` | Two connection attempts failed. |

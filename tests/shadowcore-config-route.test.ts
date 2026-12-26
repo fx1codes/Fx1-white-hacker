@@ -3,7 +3,9 @@ import test from "node:test"
 import { generateKeyPairSync } from "node:crypto"
 import { NextRequest } from "next/server.js"
 import "./support/auth-test-database.ts"
-import { createAdminSession } from "../lib/admin-session.ts"
+import { createAdminSession, getAdminSessionDetails } from "../lib/admin-session.ts"
+import { issueOwnerFreshAuthGrant } from "../lib/owner-fresh-auth.ts"
+import { OWNER_REAUTH_HEADER } from "../lib/owner-fresh-auth-shared.ts"
 import {
   closeShadowcoreConfigStore,
   deletePortalShadowcoreConfig,
@@ -33,6 +35,9 @@ const MANAGED_KEYS = [
   "FX1_DEVICE_ID",
   "FX1_DEVICE_TOKEN",
   "FX1_ACCOUNT_ID",
+  "FX1_ENGINE_URL",
+  "FX1_ENGINE_TRUSTED_ORIGINS",
+  "FX1_LOCAL_API_TOKEN",
 ]
 for (const key of MANAGED_KEYS) ORIGINAL_ENV[key] = process.env[key]
 
@@ -54,10 +59,11 @@ function configureEnv() {
   }
 }
 
-function request(method: string, options: { body?: unknown; cookie?: string; origin?: string } = {}) {
+function request(method: string, options: { body?: unknown; cookie?: string; origin?: string; headers?: Record<string, string> } = {}) {
   const headers = new Headers({ origin: options.origin ?? "http://localhost:3000" })
   if (options.cookie) headers.set("cookie", options.cookie)
   if (options.body !== undefined) headers.set("content-type", "application/json")
+  for (const [name, value] of Object.entries(options.headers ?? {})) headers.set(name, value)
   return new NextRequest("http://localhost:3000/api/shadowcore/config", {
     method,
     headers,
@@ -65,8 +71,21 @@ function request(method: string, options: { body?: unknown; cookie?: string; ori
   })
 }
 
+async function adminToken() {
+  return createAdminSession(TEST_ADMIN_EMAIL)
+}
+
 async function adminCookie() {
-  return `fx1_admin_session=${await createAdminSession(TEST_ADMIN_EMAIL)}`
+  return `fx1_admin_session=${await adminToken()}`
+}
+
+async function engineFreshAuth() {
+  const token = await adminToken()
+  const details = await getAdminSessionDetails(token)
+  assert.ok(details)
+  const issued = issueOwnerFreshAuthGrant({ sessionReference: details.reference, purpose: "engine:config_write" })
+  assert.ok(issued)
+  return { token, cookie: `fx1_admin_session=${token}`, grant: issued.grant }
 }
 
 const portalPayload = {
@@ -183,6 +202,83 @@ test("saved portal credentials are encrypted, never echoed, and drive the signed
 
   const afterClear = await diagnoseShadowcore({ fetcher: async () => { throw new Error("must not call SHADOWCORE without configuration") } })
   assert.equal(afterClear.overall, "not_configured")
+})
+
+test("engine URL and token changes require fresh owner authorization", async () => {
+  configureEnv()
+  const { token, cookie, grant } = await engineFreshAuth()
+
+  const deniedUrl = await saveConfig(request("POST", { body: { engineUrl: "http://127.0.0.1:8765" }, cookie }))
+  assert.equal(deniedUrl.status, 403)
+  assert.equal(deniedUrl.headers.get("x-fx1-reauth-required"), "engine:config_write")
+  const deniedBody = await deniedUrl.json()
+  assert.equal(deniedBody.reauthRequired, true)
+  assert.equal(deniedBody.purpose, "engine:config_write")
+  const untouched = await getConfig(request("GET", { cookie }))
+  const untouchedBody = await untouched.json()
+  assert.equal(untouchedBody.portalStore.configured, false)
+
+  // A fresh grant minted for another purpose cannot authorize an engine change.
+  const details = await getAdminSessionDetails(token)
+  assert.ok(details)
+  const wrongPurpose = issueOwnerFreshAuthGrant({ sessionReference: details.reference, purpose: "device:revoke" })
+  assert.ok(wrongPurpose)
+  const wrongGrant = await saveConfig(request("POST", {
+    body: { engineUrl: "http://127.0.0.1:8765" },
+    cookie,
+    headers: { [OWNER_REAUTH_HEADER]: wrongPurpose.grant },
+  }))
+  assert.equal(wrongGrant.status, 403)
+
+  const saved = await saveConfig(request("POST", {
+    body: { engineUrl: "http://127.0.0.1:8765", localEngineToken: "local-engine-token-123456" },
+    cookie,
+    headers: { [OWNER_REAUTH_HEADER]: grant },
+  }))
+  const savedText = await saved.text()
+  assert.equal(saved.status, 200, savedText)
+  assert.equal(savedText.includes("local-engine-token-123456"), false)
+  const savedBody = JSON.parse(savedText)
+  assert.equal(savedBody.checks.find((check: { field: string }) => check.field === "engineUrl").source, "portal")
+  assert.equal(savedBody.checks.find((check: { field: string }) => check.field === "engineUrl").valid, true)
+  assert.equal(savedBody.checks.find((check: { field: string }) => check.field === "localEngineToken").source, "portal")
+
+  // Clearing the portal store removes the engine URL/token, so it needs the same fresh grant.
+  const deniedDelete = await deleteConfig(request("DELETE", { cookie }))
+  assert.equal(deniedDelete.status, 403)
+  assert.equal(deniedDelete.headers.get("x-fx1-reauth-required"), "engine:config_write")
+  const allowedDelete = await deleteConfig(request("DELETE", {
+    cookie,
+    headers: { [OWNER_REAUTH_HEADER]: grant },
+  }))
+  assert.equal(allowedDelete.status, 200)
+  const clearedBody = await allowedDelete.json()
+  assert.equal(clearedBody.portalStore.configured, false)
+})
+
+test("portal-saved engine URLs are validated against the trusted-origin allowlist", async () => {
+  configureEnv()
+  process.env.FX1_ENGINE_TRUSTED_ORIGINS = "https://engine.example.test"
+  const { cookie, grant } = await engineFreshAuth()
+
+  const rejected = await saveConfig(request("POST", {
+    body: { engineUrl: "https://attacker.example.test" },
+    cookie,
+    headers: { [OWNER_REAUTH_HEADER]: grant },
+  }))
+  assert.equal(rejected.status, 400)
+  const rejectedBody = await rejected.json()
+  assert.equal(rejectedBody.fields.some((entry: { field: string }) => entry.field === "engineUrl"), true)
+
+  const allowed = await saveConfig(request("POST", {
+    body: { engineUrl: "https://engine.example.test" },
+    cookie,
+    headers: { [OWNER_REAUTH_HEADER]: grant },
+  }))
+  assert.equal(allowed.status, 200)
+  const allowedBody = await allowed.json()
+  assert.equal(allowedBody.checks.find((check: { field: string }) => check.field === "engineUrl").valid, true)
+  assert.equal(allowedBody.checks.find((check: { field: string }) => check.field === "engineUrl").source, "portal")
 })
 
 test("invalid portal values are rejected with field issues and no value echo", async () => {

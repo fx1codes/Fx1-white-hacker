@@ -301,11 +301,21 @@ def create_app(settings: EngineSettings | None = None) -> FastAPI:
                 detail="DNS assessment could not be completed.",
             ) from None
         record_id = str(uuid4())
+        attested_at = datetime.now(UTC).isoformat()
+        authorization_confirmed = payload.authorized is True and payload.confirm_assessment is True
         result.update(
             {
                 "record_id": record_id,
                 "scope": payload.scope,
-                "authorization_confirmed": True,
+                # Persist the attestation the caller actually submitted, never a constant.
+                "authorization": {
+                    "authorized": payload.authorized,
+                    "confirm_assessment": payload.confirm_assessment,
+                    "scope": payload.scope,
+                    "attested_at": attested_at,
+                },
+                "authorization_confirmed": authorization_confirmed,
+                "authorization_attested_at": attested_at,
             }
         )
         store.save_email_record(

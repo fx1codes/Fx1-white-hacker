@@ -17,12 +17,12 @@ export FX1_CORE_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(
 python core-bridge/server.py
 ```
 
-The service binds only to `127.0.0.1` (default port `8765`). It exposes authenticated `GET /health` and `GET /api/v1/status` endpoints. It does not execute commands, scan networks, or accept target hosts.
+The service binds only to `127.0.0.1` (default port `8790`, separate from the Python engine on `8765`; override with `FX1_CORE_PORT`). It exposes authenticated `GET /health` and `GET /api/v1/status` endpoints. Every request must come from a loopback client, carry a loopback `Host` header (`127.0.0.1`, `localhost`, or `[::1]`) to block DNS rebinding, and present the mandatory bearer token. It does not execute commands, scan networks, or accept target hosts.
 
 For the Next.js application running on the same machine, configure the same token and:
 
 ```sh
-FX1_CORE_ENGINE_URL=http://127.0.0.1:8765
+FX1_CORE_ENGINE_URL=http://127.0.0.1:8790
 FX1_CORE_TOKEN=<the-same-private-token>
 ```
 

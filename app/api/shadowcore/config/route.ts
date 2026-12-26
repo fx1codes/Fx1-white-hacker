@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server.js"
-import { json, readJsonObject, requireOwner, isSameOrigin } from "../../../../lib/api-helpers.ts"
+import { json, readJsonObject, requireFreshOwnerAuthorization, requireOwner, isSameOrigin } from "../../../../lib/api-helpers.ts"
 import { describeOwnerIdentityMapping } from "../../../../lib/fx1-account.ts"
 import {
   SHADOWCORE_ACTIVATION_STEPS,
@@ -23,8 +23,17 @@ const noStore = { "Cache-Control": "no-store" }
 const MAX_CONFIG_BODY_BYTES = 24_576
 const STRING_FIELDS = ["origin", "keyId", "privateKey", "deviceId", "deviceToken", "accountId", "engineUrl", "localEngineToken"] as const
 type StringField = (typeof STRING_FIELDS)[number]
+const ENGINE_CONFIG_FIELDS = ["engineUrl", "localEngineToken"] as const
+const ENGINE_FRESH_AUTH_PURPOSE = "engine:config_write" as const
 
 type PortalSnapshot = Awaited<ReturnType<typeof readPortalShadowcoreConfig>>
+
+function storedEngineConfigFields(portal: PortalSnapshot): string[] {
+  return ENGINE_CONFIG_FIELDS.filter((field) => {
+    const value = portal.values?.[field]
+    return typeof value === "string" && value.trim().length > 0
+  })
+}
 
 function buildReport(env: ShadowcoreConfigEnvironment, portal: PortalSnapshot) {
   const evaluation = evaluateShadowcoreConfig(env, portal.values ?? {})
@@ -78,12 +87,28 @@ export async function POST(request: NextRequest) {
   if (!isSameOrigin(request)) return json({ error: "Same-origin requests only." }, 403)
   const auth = await requireOwner(request)
   if (!auth.ok) return auth.response
+  const owner = auth.owner
 
   const parsed = await readJsonObject(request, MAX_CONFIG_BODY_BYTES)
   if (!parsed.ok) return parsed.response
   const body = parsed.value
 
+  async function refuseWithoutEngineFreshAuth(fields: string[]): Promise<NextResponse | null> {
+    const fresh = requireFreshOwnerAuthorization(request, owner, ENGINE_FRESH_AUTH_PURPOSE)
+    if (fresh.ok) return null
+    // The refused change is audited without recording the sensitive values themselves.
+    await recordConfigAudit(owner.email, "engine_configuration_change_refused", "fresh_auth_required", { fields })
+    return fresh.response
+  }
+
+  const existing = await readPortalShadowcoreConfig()
+
   if (body.clear === true) {
+    const storedEngineFields = storedEngineConfigFields(existing)
+    if (storedEngineFields.length > 0) {
+      const refused = await refuseWithoutEngineFreshAuth(storedEngineFields)
+      if (refused) return refused
+    }
     const cleared = await deletePortalShadowcoreConfig()
     if (!cleared.ok) {
       return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
@@ -92,7 +117,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
   }
 
-  const existing = await readPortalShadowcoreConfig()
   if (!existing.available) {
     return json({
       error: existing.reason === "session_secret_missing"
@@ -105,6 +129,7 @@ export async function POST(request: NextRequest) {
   // Reject malformed field types up front; unknown keys are ignored by the allowlist.
   const candidate: ShadowcorePortalValues = { ...(existing.values ?? {}) }
   const changedFields: string[] = []
+  const engineChangedFields: string[] = []
   for (const field of STRING_FIELDS) {
     const raw = body[field]
     if (raw === undefined) continue
@@ -113,6 +138,7 @@ export async function POST(request: NextRequest) {
     if (!value) continue // empty secret input means "keep the stored value"
     candidate[field as StringField] = value
     changedFields.push(field)
+    if ((ENGINE_CONFIG_FIELDS as readonly string[]).includes(field)) engineChangedFields.push(field)
   }
   if (body.allowInsecureLocalDev !== undefined) {
     if (typeof body.allowInsecureLocalDev !== "boolean") {
@@ -137,11 +163,22 @@ export async function POST(request: NextRequest) {
       if (!(STRING_FIELDS as readonly string[]).includes(field)) continue
       delete candidate[field as StringField]
       changedFields.push(`clear:${field}`)
+      if ((ENGINE_CONFIG_FIELDS as readonly string[]).includes(field)) engineChangedFields.push(`clear:${field}`)
     }
   }
 
+  // The engine URL decides where FX1_LOCAL_API_TOKEN is sent, and the engine token is a
+  // bearer secret: changing either requires a fresh owner re-authorization grant.
+  if (engineChangedFields.length > 0) {
+    const refused = await refuseWithoutEngineFreshAuth(engineChangedFields)
+    if (refused) return refused
+  }
+
   // Validate the portal candidate in isolation (environment values are authoritative and not re-saved).
-  const isolatedEnv: ShadowcoreConfigEnvironment = { NODE_ENV: process.env.NODE_ENV }
+  const isolatedEnv: ShadowcoreConfigEnvironment = {
+    NODE_ENV: process.env.NODE_ENV,
+    FX1_ENGINE_TRUSTED_ORIGINS: process.env.FX1_ENGINE_TRUSTED_ORIGINS,
+  }
   const isolated = evaluateShadowcoreConfig(isolatedEnv, candidate)
   if (isolated.invalid.length > 0) {
     return json({
@@ -177,6 +214,15 @@ export async function DELETE(request: NextRequest) {
   if (!isSameOrigin(request)) return json({ error: "Same-origin requests only." }, 403)
   const auth = await requireOwner(request)
   if (!auth.ok) return auth.response
+  const existing = await readPortalShadowcoreConfig()
+  const storedEngineFields = storedEngineConfigFields(existing)
+  if (storedEngineFields.length > 0) {
+    const fresh = requireFreshOwnerAuthorization(request, auth.owner, ENGINE_FRESH_AUTH_PURPOSE)
+    if (!fresh.ok) {
+      await recordConfigAudit(auth.owner.email, "engine_configuration_change_refused", "fresh_auth_required", { fields: storedEngineFields })
+      return fresh.response
+    }
+  }
   const cleared = await deletePortalShadowcoreConfig()
   if (!cleared.ok) {
     return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
