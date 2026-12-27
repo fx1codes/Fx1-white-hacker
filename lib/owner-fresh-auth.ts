@@ -109,6 +109,43 @@ export function parseOwnerFreshAuthGrant(token: string | undefined): FreshAuthGr
   }
 }
 
+function verifySingleOwnerFreshAuthGrant(
+  token: string,
+  options: {
+    sessionReference: string
+    purpose: FreshAuthPurpose
+    now?: number
+    secret: string
+  },
+): FreshAuthGrantClaims | null {
+  const claims = parseOwnerFreshAuthGrant(token)
+  if (!claims) return null
+  const parts = token.split(".")
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return null
+  try {
+    const expected = Buffer.from(sign(parts[1], options.secret), "base64url")
+    const supplied = Buffer.from(parts[2], "base64url")
+    if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return null
+  } catch {
+    return null
+  }
+  const nowSeconds = Math.floor((options.now ?? Date.now()) / 1000)
+  if (claims.iat > nowSeconds + CLOCK_SKEW_SECONDS) return null
+  if (claims.exp <= nowSeconds) return null
+  if (claims.ref !== options.sessionReference) return null
+  if (claims.purpose !== options.purpose) return null
+  return claims
+}
+
+const MAX_GRANTS_PER_HEADER = 4
+
+/**
+ * The X-FX1-Owner-Reauth header may carry one grant or a comma-separated list
+ * of grants, so a single request that changes two separately gated settings
+ * (for example the engine URL and the learning:delete permission) can present
+ * one grant per purpose. Each candidate is still verified for the exact session
+ * reference and purpose; grants for other purposes are ignored.
+ */
 export function verifyOwnerFreshAuthGrant(
   token: string | undefined,
   options: {
@@ -121,23 +158,21 @@ export function verifyOwnerFreshAuthGrant(
   if (!token) return null
   const secret = sessionSecret(options.env ?? process.env)
   if (!secret) return null
-  const claims = parseOwnerFreshAuthGrant(token)
-  if (!claims) return null
-  const parts = token.split(".")
-  if (parts.length !== 3 || !parts[1] || !parts[2]) return null
-  try {
-    const expected = Buffer.from(sign(parts[1], secret), "base64url")
-    const supplied = Buffer.from(parts[2], "base64url")
-    if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return null
-  } catch {
-    return null
+  const candidates = token
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .slice(0, MAX_GRANTS_PER_HEADER)
+  for (const candidate of candidates) {
+    const claims = verifySingleOwnerFreshAuthGrant(candidate, {
+      sessionReference: options.sessionReference,
+      purpose: options.purpose,
+      now: options.now,
+      secret,
+    })
+    if (claims) return claims
   }
-  const nowSeconds = Math.floor((options.now ?? Date.now()) / 1000)
-  if (claims.iat > nowSeconds + CLOCK_SKEW_SECONDS) return null
-  if (claims.exp <= nowSeconds) return null
-  if (claims.ref !== options.sessionReference) return null
-  if (claims.purpose !== options.purpose) return null
-  return claims
+  return null
 }
 
 export function readOwnerFreshAuthToken(request: Request): string | null {

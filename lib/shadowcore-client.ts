@@ -102,6 +102,7 @@ export type LearningEndpoint =
   | "learning/observations"
   | "learning/feedback"
   | "learning/records/review"
+  | "learning/records/delete"
   | "brain/query"
 
 const OWNER_SCOPE_BY_ENDPOINT: Record<LearningEndpoint, OwnerSessionScope | null> = {
@@ -113,6 +114,9 @@ const OWNER_SCOPE_BY_ENDPOINT: Record<LearningEndpoint, OwnerSessionScope | null
   "learning/observations": "observations:write",
   "learning/feedback": "feedback:write",
   "learning/records/review": "learning:review",
+  // Irreversible deletion is authorized only by its own explicit scope. It is
+  // never inferred from learning:review.
+  "learning/records/delete": "learning:delete",
   "brain/query": "brain:query",
 }
 
@@ -129,8 +133,12 @@ const LEARNING_PATHS: Record<LearningEndpoint, string> = {
   "learning/observations": "/api/integrations/white-hacker/v1/learning/observations",
   "learning/feedback": "/api/integrations/white-hacker/v1/learning/feedback",
   "learning/records/review": "/api/integrations/white-hacker/v1/learning/records/review",
+  "learning/records/delete": "/api/integrations/white-hacker/v1/learning/records/delete",
   "brain/query": "/api/integrations/white-hacker/v1/brain/query",
 }
+
+const RECORD_ACTION_ENDPOINTS = new Set<LearningEndpoint>(["learning/records/review", "learning/records/delete"])
+const RECORD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -679,9 +687,13 @@ export async function callShadowcoreLearning(
     onOwnerAssertion: options.onOwnerAssertion,
   }
   const path = LEARNING_PATHS[endpoint]
-  const resolvedPath = endpoint === "learning/records/review" && typeof payload?.recordId === "string"
-    ? `/api/integrations/white-hacker/v1/learning/records/${encodeURIComponent(payload.recordId)}/review`
-    : path
+  let resolvedPath = path
+  if (RECORD_ACTION_ENDPOINTS.has(endpoint)) {
+    const recordId = typeof payload?.recordId === "string" ? payload.recordId : ""
+    if (!RECORD_ID_PATTERN.test(recordId)) return { state: "invalid_request", status: 400 }
+    const action = endpoint === "learning/records/delete" ? "delete" : "review"
+    resolvedPath = `/api/integrations/white-hacker/v1/learning/records/${encodeURIComponent(recordId)}/${action}`
+  }
   return requestEndpoint(
     config,
     resolvedPath,

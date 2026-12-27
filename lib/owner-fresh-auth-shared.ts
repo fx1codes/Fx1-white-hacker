@@ -40,6 +40,14 @@ export const OWNER_FRESH_AUTH_PURPOSES = {
     label: "Change SHADOWCORE configuration",
     description: "Encrypted service credentials can be written or cleared.",
   },
+  "shadowcore:delete_permission": {
+    label: "Grant or revoke the learning:delete permission",
+    description: "learning:delete allows irreversible deletion of MIND learning records. It is never enabled by default and never inferred from learning:review. Grants and revocations are audited.",
+  },
+  "learning:record_delete": {
+    label: "Delete a learning record",
+    description: "Deleting a MIND learning record is irreversible. The request is only sent when SHADOWCORE HEART confirms the explicitly granted learning:delete permission for this owner session.",
+  },
   "engine:config_write": {
     label: "Change local engine URL or token",
     description: "The server sends FX1_LOCAL_API_TOKEN only to the configured engine origin, so changing the engine URL or token is a sensitive owner operation.",
@@ -70,6 +78,8 @@ export const SENSITIVE_OWNER_OPERATIONS: Array<{ operation: string; purpose: Fre
   { operation: "POST /api/devices/:id/capabilities", purpose: "device:capability_request" },
   { operation: "POST /api/shadowcore/command-centre", purpose: "command_centre:verify_device" },
   { operation: "POST/DELETE /api/shadowcore/config (engineUrl / localEngineToken)", purpose: "engine:config_write" },
+  { operation: "POST/DELETE /api/shadowcore/config (learning:delete grant or revocation)", purpose: "shadowcore:delete_permission" },
+  { operation: "DELETE /api/learning/:recordId", purpose: "learning:record_delete" },
   { operation: "POST /api/admin/sessions (revoke-session)", purpose: "session:revoke" },
   { operation: "POST /api/admin/sessions (revoke-other-sessions)", purpose: "session:revoke_others" },
   { operation: "POST /api/admin/sessions (revoke-remembered-device)", purpose: "session:revoke_remembered_device" },

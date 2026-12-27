@@ -1,6 +1,10 @@
 "use client"
 
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react"
+import { ShieldAlert, Trash2 } from "lucide-react"
+import { useFreshAuthorization } from "@/components/fresh-authorization"
+import { StatusBadge } from "@/components/ui/primitives"
+import { OWNER_REAUTH_HEADER } from "@/lib/owner-fresh-auth-shared"
 
 type LearningRecord = {
   recordId: string
@@ -20,6 +24,11 @@ type Snapshot = {
   devices: Array<{ deviceId: string; label: string; lastSeenAt: string | null; revokedAt: string | null }>
   events: Array<{ eventId: string; action: string; detail: Record<string, unknown>; createdAt: string }>
   metrics: Record<string, number>
+  authorization?: {
+    readScope: string
+    servicePermissions: string[]
+    learningDelete: { scope: string; servicePermissionGranted: boolean; note: string }
+  }
 }
 
 export function LearningCentre() {
@@ -39,6 +48,11 @@ export function LearningCentre() {
   const [supersedesId, setSupersedesId] = useState("")
   const [brainPrompt, setBrainPrompt] = useState("")
   const [brainAnswer, setBrainAnswer] = useState("")
+  const [deleteTarget, setDeleteTarget] = useState<LearningRecord | null>(null)
+  const [deleteError, setDeleteError] = useState("")
+  const [deleting, setDeleting] = useState(false)
+  const [deleteNotice, setDeleteNotice] = useState("")
+  const { requireFreshAuth, dialog: freshAuthDialog } = useFreshAuthorization()
 
   async function load() {
     try {
@@ -150,6 +164,40 @@ export function LearningCentre() {
     }
   }
 
+  async function confirmDelete() {
+    if (!deleteTarget || deleting) return
+    setDeleting(true)
+    setDeleteError("")
+    try {
+      const grant = await requireFreshAuth("learning:record_delete")
+      if (!grant) {
+        setDeleteError("Fresh owner authorization is required to delete a learning record. The record was not deleted.")
+        return
+      }
+      const response = await fetch(`/api/learning/${encodeURIComponent(deleteTarget.recordId)}`, {
+        method: "DELETE",
+        headers: { Origin: window.location.origin, [OWNER_REAUTH_HEADER]: grant },
+        cache: "no-store",
+      })
+      const result = await response.json().catch(() => ({})) as Record<string, unknown>
+      if (!response.ok) {
+        throw new Error(typeof result.error === "string" ? result.error : `Delete failed (${response.status}).`)
+      }
+      const title = deleteTarget.title
+      setDeleteTarget(null)
+      setDeleteNotice(
+        typeof result.warning === "string"
+          ? `Deleted "${title}" in SHADOWCORE. ${result.warning}`
+          : `Deleted "${title}". The deletion and its SHADOWCORE permission check were audited.`,
+      )
+      await load()
+    } catch (caught) {
+      setDeleteError(caught instanceof Error ? caught.message : "Unable to delete the learning record.")
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   async function registerDevice() {
     if (!window.confirm("Register this browser as an FX1 device? Its one-time credential will be copied to the clipboard. Continue only on a trusted owner device.")) return
     try {
@@ -230,6 +278,10 @@ export function LearningCentre() {
     }
   }
 
+  const servicePermissions = snapshot?.authorization?.servicePermissions ?? []
+  const deleteStatusKnown = snapshot?.authorization !== undefined
+  const deleteGranted = snapshot?.authorization?.learningDelete.servicePermissionGranted === true
+
   return (
     <section className="space-y-6">
       <header className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
@@ -241,6 +293,7 @@ export function LearningCentre() {
       </header>
 
       {error && <p role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/[0.06] px-4 py-3 text-sm text-rose-200">{error}</p>}
+      {deleteNotice && <p role="status" className="rounded-xl border border-emerald-300/20 bg-emerald-300/[0.06] px-4 py-3 text-sm text-emerald-100">{deleteNotice}</p>}
 
       <div className="grid gap-4 sm:grid-cols-3">
         {["proposed", "approved", "rejected"].map((key) => (
@@ -330,6 +383,27 @@ export function LearningCentre() {
           <h3 className="text-sm font-semibold text-white">Knowledge review</h3>
           <button type="button" onClick={() => void load()} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300">Refresh</button>
         </div>
+
+        <div className="mt-4 rounded-xl border border-white/10 p-3">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">SHADOWCORE permission status</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <StatusBadge tone={snapshot ? "ok" : "neutral"}>learning:read</StatusBadge>
+            <StatusBadge tone={servicePermissions.includes("learning:review") ? "ok" : "neutral"}>
+              learning:review · {servicePermissions.includes("learning:review") ? "granted" : "not granted"}
+            </StatusBadge>
+            <StatusBadge tone={deleteGranted ? "ok" : "warn"}>
+              learning:delete · {deleteGranted ? "granted" : "not granted"}
+            </StatusBadge>
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-slate-400">
+            {!deleteStatusKnown
+              ? "Delete permission status is unavailable until the learning snapshot loads from SHADOWCORE."
+              : deleteGranted
+                ? "learning:delete is provisioned on the WHITE HACKER service key. Deleting a record still requires fresh owner authorization and SHADOWCORE HEART approval of the learning:delete scope for this owner session."
+                : "learning:delete is not granted. It is never enabled by default and learning:review never authorizes deletion. Request it in Settings & integrations; SHADOWCORE must provision it explicitly on the service key."}
+          </p>
+        </div>
+
         <div className="mt-4 space-y-3">
           {snapshot?.records.map((record) => (
             <article key={record.recordId} className="rounded-xl border border-white/10 p-4">
@@ -339,12 +413,26 @@ export function LearningCentre() {
                   <p className="mt-1 text-xs text-slate-500">{record.status} · {record.kind} · v{record.version} · confidence {record.confidence}</p>
                   <p className="mt-1 break-all text-[10px] text-slate-600">sha256 {record.sourceSha256}</p>
                 </div>
-                {record.status === "proposed" && (
-                  <div className="flex gap-2">
-                    <button type="button" disabled={busy} onClick={() => void review(record.recordId, "approve")} className="rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950">Approve</button>
-                    <button type="button" disabled={busy} onClick={() => void review(record.recordId, "reject")} className="rounded-lg border border-rose-300/30 px-3 py-2 text-xs text-rose-200">Reject</button>
-                  </div>
-                )}
+                <div className="flex flex-wrap items-start gap-2">
+                  {record.status === "proposed" && (
+                    <>
+                      <button type="button" disabled={busy} onClick={() => void review(record.recordId, "approve")} className="rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950">Approve</button>
+                      <button type="button" disabled={busy} onClick={() => void review(record.recordId, "reject")} className="rounded-lg border border-rose-300/30 px-3 py-2 text-xs text-rose-200">Reject</button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy || !deleteGranted}
+                    title={deleteGranted ? "Permanently delete this learning record" : "learning:delete permission is not granted"}
+                    onClick={() => {
+                      setDeleteError("")
+                      setDeleteTarget(record)
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-300/30 px-3 py-2 text-xs text-rose-200 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Trash2 className="size-3" aria-hidden="true" /> Delete
+                  </button>
+                </div>
               </div>
               <p className="mt-3 max-h-28 overflow-auto whitespace-pre-wrap text-xs leading-5 text-slate-300">{record.content}</p>
             </article>
@@ -352,6 +440,57 @@ export function LearningCentre() {
           {!snapshot?.records.length && <p className="text-xs text-slate-500">No learning records yet.</p>}
         </div>
       </section>
+
+      {deleteTarget ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="learning-delete-title"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !deleting) setDeleteTarget(null)
+            }}
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0a1320] p-5"
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-rose-300/30 bg-rose-300/10 text-rose-200">
+                <ShieldAlert className="size-4" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 id="learning-delete-title" className="text-sm font-semibold text-white">Delete learning record</h2>
+                <p className="mt-1 text-xs leading-5 text-slate-400">
+                  Permanently delete <span className="text-slate-200">{deleteTarget.title}</span> ({deleteTarget.status} · {deleteTarget.kind} · v{deleteTarget.version}) from the MIND learning store? This cannot be undone.
+                </p>
+              </div>
+            </div>
+            <p className="mt-3 text-[11px] leading-5 text-slate-400">
+              Requires fresh owner authorization (learning:record_delete). The request is sent only when SHADOWCORE HEART confirms the explicit learning:delete permission; the attempt and its outcome are audited.
+            </p>
+            {deleteError && <p role="alert" className="mt-3 rounded-lg border border-rose-400/30 bg-rose-400/10 px-3 py-2 text-xs leading-5 text-rose-200">{deleteError}</p>}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                autoFocus
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="min-h-10 rounded-xl border border-white/10 px-4 text-xs text-slate-300 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void confirmDelete()}
+                className="min-h-10 rounded-xl bg-rose-400 px-4 text-xs font-semibold text-slate-950 disabled:opacity-50"
+              >
+                {deleting ? "Deleting…" : "Delete permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {freshAuthDialog}
 
       <section className="grid gap-4 md:grid-cols-2">
         <article className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">

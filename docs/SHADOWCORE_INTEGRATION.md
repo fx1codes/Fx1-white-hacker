@@ -162,9 +162,30 @@ The engine is never simulated as available, and no unauthenticated execution end
 | POST | `/api/integrations/white-hacker/v1/learning/records/lesson` | `learning:write` | Propose a lesson. |
 | POST | `/api/integrations/white-hacker/v1/learning/observations` | `observations:write` | Propose an owner observation. |
 | POST | `/api/integrations/white-hacker/v1/learning/feedback` | `feedback:write` | Submit feedback / correction. |
-| POST | `/api/integrations/white-hacker/v1/learning/records/:recordId/review` | `learning:review` | Approve or reject a proposed record. |
+| POST | `/api/integrations/white-hacker/v1/learning/records/:recordId/review` | `learning:review` | Approve or reject a proposed record. Never authorizes deletion. |
+| POST | `/api/integrations/white-hacker/v1/learning/records/:recordId/delete` | `learning:delete` | Irreversible deletion (SHADOWCORE PR #15, not yet merged into SHADOWCORE `main`). Explicit-only permission: never default, never inherited by existing/default keys, never inferred from `learning:review`. WHITE HACKER fails closed when the SHADOWCORE deployment does not expose it. |
 | POST | `/api/integrations/white-hacker/v1/learning/devices/revoke` | `devices:manage` | Revoke an FX1 device. |
 | POST | `/api/integrations/white-hacker/v1/learning/devices/register` | `devices:manage` | **Not usable by services.** SHADOWCORE answers 403: device enrollment requires independent account approval. |
+
+## Irreversible learning deletion (explicit `learning:delete` permission)
+
+SHADOWCORE PR #15 moved `POST /api/integrations/white-hacker/v1/learning/records/:recordId/delete` to a dedicated HEART permission, `learning:delete`. WHITE HACKER implements its side of that contract while staying fail-closed if the SHADOWCORE deployment has not merged PR #15 yet.
+
+**Owner grant workflow (`Settings & integrations` → Requested owner permissions).** Permissions stay distinct: `learning:read` (read approved knowledge), `learning:write` (propose lessons), `learning:review` (approve/reject proposals) and `learning:delete` (irreversible deletion) are listed separately with their access level.
+
+- `learning:delete` is an explicit-only opt-in. It is not in `DEFAULT_REQUESTED_PERMISSIONS`, is never added automatically, and a saved list that does not contain it stays without it. The portal shows it in a separate warning block that is unchecked by default.
+- Granting or revoking `learning:delete` requires fresh owner authorization bound to `shadowcore:delete_permission` (`X-FX1-Owner-Reauth`). The request is recorded as `learning_delete_permission_granted` or `learning_delete_permission_revoked` in `fx1_audit_events` (category `shadowcore`), together with the refusal audit when the fresh grant is missing. Clearing the portal configuration revokes a stored `learning:delete` grant only with the same fresh authorization.
+- Requesting the permission in WHITE HACKER does not grant it in SHADOWCORE. Only an FX1 account owner may provision an account-scoped WHITE HACKER service key whose explicit `permissions` array includes `"learning:delete"` (SHADOWCORE PR #15). Existing keys and default (unscoped) keys do not inherit it, so a key provisioned before this change keeps failing closed until it is rotated with the explicit permission.
+
+**Delete workflow (`Memory & intelligence` → Training Centre).** The knowledge list shows the service permission status for `learning:read`, `learning:review` and `learning:delete` separately. Deleting a record:
+
+1. Requires `learning:delete` to be reported as granted to the service key by HEART `/auth/verify`; otherwise the delete control is disabled and explains why.
+2. Requires a fresh owner authorization grant bound to `learning:record_delete`.
+3. Asks SHADOWCORE HEART to verify the `learning:delete` scope with a signed, nonce-bound `FX1-OWNER-SESSION-V1` assertion. HEART must confirm the service permission **and** the owner grant for this session; `learning:review` alone is denied with `403` and no delete request is sent.
+4. Writes a required intent audit (`learning_record_delete`, outcome `intent`) before the signed request leaves WHITE HACKER. If the audit cannot be stored the delete is not sent (`503 audit_unavailable`).
+5. Sends `POST /api/integrations/white-hacker/v1/learning/records/:recordId/delete` with the FX1 device credential in the body and the `learning:delete` owner assertion. Only `{ "deleted": true }` is reported as success; the result is audited (`deleted`, `delete_failed:<state>` or a refusal outcome).
+
+A revoked key, a revoked owner grant, a missing fresh authorization or an unavailable audit store never results in a deletion. The SHADOWCORE delete endpoint itself is only present in SHADOWCORE PR #15; against a SHADOWCORE deployment without it the route answers `404`-mapped `endpoint_not_found` and never claims the record was deleted.
 
 ## Command Centre adapter (aligned with SHADOWCORE PR #14, disabled by default)
 

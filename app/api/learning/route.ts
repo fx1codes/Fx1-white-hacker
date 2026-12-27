@@ -52,7 +52,25 @@ export async function GET(request: NextRequest) {
   if (result.state !== "response") {
     return NextResponse.json({ error: result.state }, { status: result.state === "authentication_failed" ? 502 : 503, headers: noStore })
   }
-  return NextResponse.json(result.payload, { status: result.status, headers: noStore })
+  const payload = result.payload
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return NextResponse.json(payload, { status: result.status, headers: noStore })
+  }
+  // Permission status for the owner UI. HEART returns the service key's
+  // effective permissions; learning:delete is reported separately because it is
+  // never granted by default and is never inferred from learning:review.
+  return NextResponse.json({
+    ...(payload as Record<string, unknown>),
+    authorization: {
+      readScope: "learning:read",
+      servicePermissions: gate.permissions,
+      learningDelete: {
+        scope: "learning:delete",
+        servicePermissionGranted: gate.permissions.includes("learning:delete"),
+        note: "Deleting a record also requires fresh owner authorization and SHADOWCORE HEART approval of the learning:delete scope for this owner session.",
+      },
+    },
+  }, { status: result.status, headers: noStore })
 }
 
 export async function POST(request: NextRequest) {

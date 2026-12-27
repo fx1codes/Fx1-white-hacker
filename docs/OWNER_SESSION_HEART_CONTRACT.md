@@ -42,7 +42,7 @@ Claims:
 | `sessionRef` | First 24 hex characters of the SHA-256 owner-session ID hash (matches WHITE HACKER session reference and audit logs). |
 | `accountId` | Mapped SHADOWCORE account (`fx1_<64 lowercase hex>`), matching the request body `accountId`. |
 | `deviceId` | Mapped device identifier, matching the request body `deviceId`. |
-| `scopes` | One scope per privileged request: `brain:query`, `learning:read`, `learning:write`, `learning:review`, `observations:write`, `feedback:write`, `devices:read`, `devices:manage`. |
+| `scopes` | One scope per privileged request: `brain:query`, `learning:read`, `learning:write`, `learning:review`, `learning:delete`, `observations:write`, `feedback:write`, `devices:read`, `devices:manage`. |
 | `requestNonce` | Must equal the service request `X-FX1-Nonce`. Prevents replay on a different request; the service channel also rejects reused nonces. |
 | `issuedAt` / `expiresAt` | Unix seconds. Default lifetime 60 s, maximum 120 s. |
 | `jti` | Random 32-character identifier for audit correlation. |
@@ -53,6 +53,15 @@ Claims:
 2. Account/device mapping is resolved from `FX1_ACCOUNT_ID` (or the configured owner email) and `FX1_DEVICE_ID`.
 3. `GET /api/integrations/white-hacker/v1/auth/verify` confirms the service identity, key ID and required scope before any privileged call; the assertion is sent on this verification request as well.
 4. Privileged requests carry a fresh assertion bound to the fresh service nonce; failures are classified and never silently upgrade to another SHADOWCORE scope.
+
+### Irreversible learning deletion (`learning:delete`)
+
+SHADOWCORE remediation PR #15 (`Fx1cryptos/shadow-core` PR #15) gives irreversible learning-record deletion its own HEART permission. `learning:review` (and every other scope) no longer authorizes `POST /api/integrations/white-hacker/v1/learning/records/:recordId/delete`, and existing grants do not satisfy the new permission.
+
+- WHITE HACKER requests deletion only through `DELETE /api/learning/:recordId`, which requires a fresh owner authorization grant (`learning:record_delete`), then a HEART check of the exact `learning:delete` scope (service key permission **and** HEART owner grant for this session), then a durable intent audit before the signed request leaves WHITE HACKER, then the signed `FX1-SERVICE-REQUEST-V1` delete request carrying an `FX1-OWNER-SESSION-V1` assertion whose single scope is `learning:delete`. A `learning:review` grant is never sent for a delete and never accepted as a substitute.
+- The service key receives `learning:delete` only when an FX1 account owner provisions an account-scoped key whose explicit `permissions` array includes it. Existing keys and default (unscoped) keys do not inherit it.
+- `learning:delete` can be requested in `Settings & integrations` only as an explicit opt-in: it is absent from the default requested permissions, granting or revoking it requires fresh owner authorization (`shadowcore:delete_permission`), and the grant/revocation is audited (`learning_delete_permission_granted` / `learning_delete_permission_revoked`).
+- When HEART denies the scope, the key or owner grant was revoked, or the intent audit cannot be stored, the delete fails closed and SHADOWCORE is never asked to delete the record.
 
 ### Revocation propagation
 
