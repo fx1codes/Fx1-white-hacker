@@ -48,6 +48,15 @@ export type ShadowcoreActivationChecklist = {
   readyForActivation: boolean
 }
 
+export type ShadowcorePermissionDescriptor = {
+  id: string
+  label: string
+  access: "read" | "write" | "review" | "delete" | "query" | "device"
+  description: string
+  explicitOnly: boolean
+  irreversible: boolean
+}
+
 export type ShadowcoreConfigReport = {
   checks: ShadowcoreConfigCheck[]
   missing: string[]
@@ -58,6 +67,8 @@ export type ShadowcoreConfigReport = {
   publicKeyFingerprint: string | null
   requestedPermissions: string[]
   requestablePermissions: string[]
+  explicitOnlyPermissions: string[]
+  permissionCatalog: ShadowcorePermissionDescriptor[]
   mandatoryPermissions: string[]
   ownerIdentity: { accountId: string | null; accountSource: string; deviceId: string | null; deviceConfigured: boolean }
   activationSteps: Array<{ title: string; detail: string }>
@@ -69,6 +80,17 @@ export type ShadowcoreConfigReport = {
     updatedAt: string | null
     updatedBy: string | null
   }
+}
+
+const LEARNING_DELETE_PERMISSION = "learning:delete"
+
+const ACCESS_LABEL: Record<ShadowcorePermissionDescriptor["access"], string> = {
+  read: "read",
+  write: "write",
+  review: "review",
+  delete: "delete",
+  query: "query",
+  device: "device",
 }
 
 type FormField = {
@@ -157,15 +179,26 @@ export function ShadowcoreConfiguration({
         const value = payload[field]
         return typeof value === "string" && value.trim().length > 0
       })
-      const headers: Record<string, string> = {}
+      const grants: string[] = []
       if (touchesEngine) {
         const grant = await requireFreshAuth("engine:config_write")
         if (!grant) {
           setSubmitError("Fresh owner authorization is required to change the engine URL or token.")
           return
         }
-        headers[OWNER_REAUTH_HEADER] = grant
+        grants.push(grant)
       }
+      const deletePermissionBefore = data?.requestedPermissions.includes(LEARNING_DELETE_PERMISSION) ?? false
+      const deletePermissionAfter = selectedPermissions.includes(LEARNING_DELETE_PERMISSION)
+      if (deletePermissionBefore !== deletePermissionAfter) {
+        const grant = await requireFreshAuth("shadowcore:delete_permission")
+        if (!grant) {
+          setSubmitError("Fresh owner authorization is required to grant or revoke the learning:delete permission.")
+          return
+        }
+        grants.push(grant)
+      }
+      const headers: Record<string, string> = grants.length > 0 ? { [OWNER_REAUTH_HEADER]: grants.join(",") } : {}
       const report = await apiFetch<ShadowcoreConfigReport>("/api/shadowcore/config", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -191,15 +224,24 @@ export function ShadowcoreConfiguration({
       const clearsStoredEngine = data?.checks.some((check) =>
         (check.field === "engineUrl" || check.field === "localEngineToken") && check.source === "portal",
       ) ?? false
-      const headers: Record<string, string> = {}
+      const grants: string[] = []
       if (clearsStoredEngine) {
         const grant = await requireFreshAuth("engine:config_write")
         if (!grant) {
           setSubmitError("Fresh owner authorization is required to clear the stored engine URL or token.")
           return
         }
-        headers[OWNER_REAUTH_HEADER] = grant
+        grants.push(grant)
       }
+      if (data?.requestedPermissions.includes(LEARNING_DELETE_PERMISSION)) {
+        const grant = await requireFreshAuth("shadowcore:delete_permission")
+        if (!grant) {
+          setSubmitError("Fresh owner authorization is required to revoke the learning:delete permission.")
+          return
+        }
+        grants.push(grant)
+      }
+      const headers: Record<string, string> = grants.length > 0 ? { [OWNER_REAUTH_HEADER]: grants.join(",") } : {}
       const report = await apiFetch<ShadowcoreConfigReport>("/api/shadowcore/config", { method: "DELETE", headers })
       await mutate(report, { revalidate: false })
       setValues({})
@@ -420,13 +462,14 @@ export function ShadowcoreConfiguration({
             <fieldset className="rounded-xl border border-line px-3 py-2.5">
               <legend className="px-1 text-xs font-medium text-foreground">Requested owner permissions</legend>
               <p className="mb-2 text-[11px] leading-4 text-muted">
-                The service key receives these permissions from SHADOWCORE at provisioning time. A probe reports any requested scope that HEART does not grant.
+                The service key receives these permissions from SHADOWCORE at provisioning time. A probe reports any requested scope that HEART does not grant. Read, write and review scopes never imply delete.
               </p>
-              <div className="grid gap-1.5 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-2">
                 {data.requestablePermissions.map((permission) => {
                   const checked = selectedPermissions.includes(permission)
+                  const descriptor = data.permissionCatalog.find((entry) => entry.id === permission)
                   return (
-                    <label key={permission} className="flex items-center gap-2 font-mono text-[11px] text-foreground">
+                    <label key={permission} className="flex items-start gap-2 text-[11px] text-foreground">
                       <input
                         type="checkbox"
                         checked={checked}
@@ -437,13 +480,56 @@ export function ShadowcoreConfiguration({
                           setPermissions(next)
                           setSavedAt(null)
                         }}
-                        className="size-3.5 accent-current"
+                        className="mt-0.5 size-3.5 shrink-0 accent-current"
                       />
-                      {permission}
+                      <span className="min-w-0">
+                        <span className="block font-mono text-[11px] text-foreground">{permission}</span>
+                        {descriptor ? (
+                          <span className="block text-[10px] leading-4 text-muted">
+                            {ACCESS_LABEL[descriptor.access]} · {descriptor.label} — {descriptor.description}
+                          </span>
+                        ) : null}
+                      </span>
                     </label>
                   )
                 })}
               </div>
+
+              {data.explicitOnlyPermissions.map((permission) => {
+                const descriptor = data.permissionCatalog.find((entry) => entry.id === permission)
+                const checked = selectedPermissions.includes(permission)
+                return (
+                  <div key={permission} className="mt-3 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5">
+                    <label className="flex items-start gap-2 text-[11px] text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(event) => {
+                          const next = event.target.checked
+                            ? [...selectedPermissions, permission]
+                            : selectedPermissions.filter((entry) => entry !== permission)
+                          setPermissions(next)
+                          setSavedAt(null)
+                        }}
+                        className="mt-0.5 size-3.5 shrink-0 accent-current"
+                      />
+                      <span className="min-w-0">
+                        <span className="block font-mono text-[11px] font-semibold text-foreground">
+                          {permission} <span className="font-sans text-[10px] font-medium uppercase tracking-[0.14em] text-warn">explicit opt-in · irreversible</span>
+                        </span>
+                        <span className="mt-0.5 block text-[10px] leading-4 text-muted">
+                          {descriptor?.description ?? "Irreversibly deletes MIND learning records. Never granted by default."}
+                        </span>
+                      </span>
+                    </label>
+                    <p className="mt-1.5 text-[10px] leading-4 text-muted">
+                      {checked
+                        ? "Enabling learning:delete requires fresh owner authorization when saved and is audited. SHADOWCORE only grants it when the service key is provisioned with this permission; existing keys do not inherit it."
+                        : "Off by default. learning:review does not authorize deletion and no other permission is promoted to delete."}
+                    </p>
+                  </div>
+                )
+              })}
             </fieldset>
 
             {submitError ? <ErrorNote>{submitError}</ErrorNote> : null}

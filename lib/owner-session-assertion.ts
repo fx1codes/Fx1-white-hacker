@@ -20,6 +20,7 @@ export const OWNER_SESSION_SCOPES = [
   "learning:read",
   "learning:write",
   "learning:review",
+  "learning:delete",
   "observations:write",
   "feedback:write",
   "devices:read",

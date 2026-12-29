@@ -38,6 +38,7 @@ export const SHADOWCORE_SERVICE_PERMISSIONS = [
   "learning:read",
   "learning:write",
   "learning:review",
+  "learning:delete",
   "observations:write",
   "feedback:write",
   "devices:read",
@@ -45,6 +46,10 @@ export const SHADOWCORE_SERVICE_PERMISSIONS = [
   "brain:query",
 ] as const
 
+/**
+ * Standard requestable permissions. They form the default grant request when a
+ * portal configuration has never selected permissions explicitly.
+ */
 export const SHADOWCORE_REQUESTABLE_PERMISSIONS = [
   "brain:query",
   "learning:read",
@@ -55,6 +60,46 @@ export const SHADOWCORE_REQUESTABLE_PERMISSIONS = [
   "devices:read",
   "devices:manage",
 ] as const
+
+/**
+ * Permissions that are never requested or granted by default. Each one must be
+ * enabled explicitly by the owner (fresh owner authorization required), must be
+ * provisioned explicitly on the SHADOWCORE service key, and is never inherited
+ * from an existing or default key.
+ */
+export const SHADOWCORE_EXPLICIT_ONLY_PERMISSIONS = ["learning:delete"] as const
+
+/** Every permission the WHITE HACKER portal may request, including explicit opt-ins. */
+export const SHADOWCORE_GRANTABLE_PERMISSIONS = [
+  ...SHADOWCORE_REQUESTABLE_PERMISSIONS,
+  ...SHADOWCORE_EXPLICIT_ONLY_PERMISSIONS,
+] as const
+
+export type ShadowcoreGrantablePermission = (typeof SHADOWCORE_GRANTABLE_PERMISSIONS)[number]
+
+export type ShadowcorePermissionAccess = "read" | "write" | "review" | "delete" | "query" | "device"
+
+export type ShadowcorePermissionDescriptor = {
+  id: ShadowcoreGrantablePermission
+  label: string
+  access: ShadowcorePermissionAccess
+  description: string
+  explicitOnly: boolean
+  irreversible: boolean
+}
+
+/** Human-readable catalog used by the portal UI to keep read, review and delete distinct. */
+export const SHADOWCORE_PERMISSION_CATALOG: readonly ShadowcorePermissionDescriptor[] = [
+  { id: "brain:query", label: "BRAIN reasoning query", access: "query", description: "Runs signed BRAIN reasoning queries on the owner's behalf.", explicitOnly: false, irreversible: false },
+  { id: "learning:read", label: "Approved knowledge read", access: "read", description: "Reads the approved MIND learning snapshot.", explicitOnly: false, irreversible: false },
+  { id: "learning:write", label: "Propose learning records", access: "write", description: "Proposes lessons and corrections for review. Cannot approve or delete.", explicitOnly: false, irreversible: false },
+  { id: "learning:review", label: "Review proposed knowledge", access: "review", description: "Approves or rejects proposed learning records. Never authorizes deletion.", explicitOnly: false, irreversible: false },
+  { id: "learning:delete", label: "Delete learning records", access: "delete", description: "Irreversibly deletes MIND learning records. Never granted by default and never inferred from learning:review; the owner must enable it explicitly and SHADOWCORE must provision it on the service key.", explicitOnly: true, irreversible: true },
+  { id: "observations:write", label: "Propose observations", access: "write", description: "Proposes owner observations for review.", explicitOnly: false, irreversible: false },
+  { id: "feedback:write", label: "Submit feedback", access: "write", description: "Submits feedback and optional corrections.", explicitOnly: false, irreversible: false },
+  { id: "devices:read", label: "Read device state", access: "device", description: "Reads SHADOWCORE device and Command Centre state for the owner.", explicitOnly: false, irreversible: false },
+  { id: "devices:manage", label: "Manage FX1 devices", access: "device", description: "Revokes devices enrolled in the FX1 account.", explicitOnly: false, irreversible: false },
+]
 
 export const SHADOWCORE_MANDATORY_PERMISSIONS = ["service:verify", "service:status:read"] as const
 
@@ -467,9 +512,36 @@ function portalValue(portal: ShadowcorePortalValues, field: ShadowcoreConfigFiel
 
 function normalizeRequestedPermissions(value: unknown): string[] {
   if (!Array.isArray(value)) return [...DEFAULT_REQUESTED_PERMISSIONS]
-  const allowed = new Set<string>(SHADOWCORE_REQUESTABLE_PERMISSIONS)
+  const allowed = new Set<string>(SHADOWCORE_GRANTABLE_PERMISSIONS)
   const selected = value.filter((entry): entry is string => typeof entry === "string" && allowed.has(entry))
   return [...new Set(selected)]
+}
+
+export function isShadowcoreExplicitOnlyPermission(permission: string): boolean {
+  return (SHADOWCORE_EXPLICIT_ONLY_PERMISSIONS as readonly string[]).includes(permission)
+}
+
+export function hasShadowcoreLearningDeletePermission(permissions: readonly string[]): boolean {
+  return permissions.includes("learning:delete")
+}
+
+export type LearningDeleteGrantChange = "granted" | "revoked" | null
+
+/**
+ * Compares two requested-permission lists and reports whether the owner
+ * explicitly granted or revoked the irreversible `learning:delete` permission.
+ * Because explicit-only permissions are absent from DEFAULT_REQUESTED_PERMISSIONS,
+ * nothing is reported as granted unless the owner listed it themselves.
+ */
+export function describeLearningDeleteGrantChange(
+  previous: readonly string[],
+  next: readonly string[],
+): LearningDeleteGrantChange {
+  const before = hasShadowcoreLearningDeletePermission(previous)
+  const after = hasShadowcoreLearningDeletePermission(next)
+  if (!before && after) return "granted"
+  if (before && !after) return "revoked"
+  return null
 }
 
 /**
@@ -734,7 +806,7 @@ export const SHADOWCORE_ACTIVATION_STEPS: readonly { title: string; detail: stri
   },
   {
     title: "2. Provision the matching public key in SHADOWCORE",
-    detail: "As a SHADOWCORE administrator, send the printed Ed25519 public key to SHADOWCORE's key provisioning route POST /api/settings/service-integrations/white-hacker/keys with the same keyId and a future expiresAt (maximum 365 days). SHADOWCORE grants the service permissions when the key is created.",
+    detail: "As a SHADOWCORE administrator, send the printed Ed25519 public key to SHADOWCORE's key provisioning route POST /api/settings/service-integrations/white-hacker/keys with the same keyId and a future expiresAt (maximum 365 days). SHADOWCORE grants the service permissions when the key is created. The irreversible learning:delete permission is never part of the default grant: only an FX1 account owner may add it by provisioning an account-scoped key whose explicit permissions array includes learning:delete (SHADOWCORE PR #15).",
   },
   {
     title: "3. Set the SHADOWCORE origin and key ID",

@@ -2,11 +2,16 @@ import { NextRequest, NextResponse } from "next/server.js"
 import { json, readJsonObject, requireFreshOwnerAuthorization, requireOwner, isSameOrigin } from "../../../../lib/api-helpers.ts"
 import { describeOwnerIdentityMapping } from "../../../../lib/fx1-account.ts"
 import {
+  DEFAULT_REQUESTED_PERMISSIONS,
   SHADOWCORE_ACTIVATION_STEPS,
   SHADOWCORE_CONFIG_FIELDS,
+  SHADOWCORE_EXPLICIT_ONLY_PERMISSIONS,
+  SHADOWCORE_PERMISSION_CATALOG,
   SHADOWCORE_REQUESTABLE_PERMISSIONS,
   SHADOWCORE_MANDATORY_PERMISSIONS,
+  describeLearningDeleteGrantChange,
   evaluateShadowcoreConfig,
+  hasShadowcoreLearningDeletePermission,
   pickPortalShadowcoreValues,
   type ShadowcoreConfigEnvironment,
   type ShadowcorePortalValues,
@@ -25,8 +30,20 @@ const STRING_FIELDS = ["origin", "keyId", "privateKey", "deviceId", "deviceToken
 type StringField = (typeof STRING_FIELDS)[number]
 const ENGINE_CONFIG_FIELDS = ["engineUrl", "localEngineToken"] as const
 const ENGINE_FRESH_AUTH_PURPOSE = "engine:config_write" as const
+const LEARNING_DELETE_PERMISSION = "learning:delete" as const
+const DELETE_PERMISSION_FRESH_AUTH_PURPOSE = "shadowcore:delete_permission" as const
 
 type PortalSnapshot = Awaited<ReturnType<typeof readPortalShadowcoreConfig>>
+
+/** Stored requested permissions, falling back to the default grant request (which never includes learning:delete). */
+function storedRequestedPermissions(portal: PortalSnapshot): string[] {
+  return portal.values?.requestedPermissions ?? [...DEFAULT_REQUESTED_PERMISSIONS]
+}
+
+/** Whether the portal currently requests the irreversible learning:delete permission. */
+function storedLearningDeletePermission(portal: PortalSnapshot): boolean {
+  return hasShadowcoreLearningDeletePermission(storedRequestedPermissions(portal))
+}
 
 function storedEngineConfigFields(portal: PortalSnapshot): string[] {
   return ENGINE_CONFIG_FIELDS.filter((field) => {
@@ -47,6 +64,8 @@ function buildReport(env: ShadowcoreConfigEnvironment, portal: PortalSnapshot) {
     publicKeyFingerprint: evaluation.publicKeyFingerprint,
     requestedPermissions: evaluation.resolved.requestedPermissions,
     requestablePermissions: [...SHADOWCORE_REQUESTABLE_PERMISSIONS],
+    explicitOnlyPermissions: [...SHADOWCORE_EXPLICIT_ONLY_PERMISSIONS],
+    permissionCatalog: [...SHADOWCORE_PERMISSION_CATALOG],
     mandatoryPermissions: [...SHADOWCORE_MANDATORY_PERMISSIONS],
     ownerIdentity: describeOwnerIdentityMapping(),
     activationSteps: [...SHADOWCORE_ACTIVATION_STEPS],
@@ -101,6 +120,20 @@ export async function POST(request: NextRequest) {
     return fresh.response
   }
 
+  async function refuseWithoutDeletePermissionFreshAuth(change: "granted" | "revoked", scope: string): Promise<NextResponse | null> {
+    const fresh = requireFreshOwnerAuthorization(request, owner, DELETE_PERMISSION_FRESH_AUTH_PURPOSE)
+    if (fresh.ok) return null
+    await recordConfigAudit(
+      owner.email,
+      change === "granted"
+        ? "learning_delete_permission_grant_refused"
+        : "learning_delete_permission_revocation_refused",
+      "fresh_auth_required",
+      { permission: LEARNING_DELETE_PERMISSION, change, scope },
+    )
+    return fresh.response
+  }
+
   const existing = await readPortalShadowcoreConfig()
 
   if (body.clear === true) {
@@ -109,11 +142,23 @@ export async function POST(request: NextRequest) {
       const refused = await refuseWithoutEngineFreshAuth(storedEngineFields)
       if (refused) return refused
     }
+    const revokesDeletePermission = storedLearningDeletePermission(existing)
+    if (revokesDeletePermission) {
+      const refused = await refuseWithoutDeletePermissionFreshAuth("revoked", "portal_clear")
+      if (refused) return refused
+    }
     const cleared = await deletePortalShadowcoreConfig()
     if (!cleared.ok) {
       return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
     }
     await recordConfigAudit(auth.owner.email, "configuration_cleared", "success", { scope: "portal" })
+    if (revokesDeletePermission) {
+      await recordConfigAudit(auth.owner.email, "learning_delete_permission_revoked", "success", {
+        permission: LEARNING_DELETE_PERMISSION,
+        change: "revoked",
+        scope: "portal_clear",
+      })
+    }
     return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
   }
 
@@ -174,6 +219,17 @@ export async function POST(request: NextRequest) {
     if (refused) return refused
   }
 
+  // learning:delete is an explicit-only permission: enabling or removing it from
+  // the requested grant needs its own fresh owner authorization and is audited.
+  const deleteGrantChange = describeLearningDeleteGrantChange(
+    storedRequestedPermissions(existing),
+    candidate.requestedPermissions ?? [...DEFAULT_REQUESTED_PERMISSIONS],
+  )
+  if (deleteGrantChange) {
+    const refused = await refuseWithoutDeletePermissionFreshAuth(deleteGrantChange, "portal")
+    if (refused) return refused
+  }
+
   // Validate the portal candidate in isolation (environment values are authoritative and not re-saved).
   const isolatedEnv: ShadowcoreConfigEnvironment = {
     NODE_ENV: process.env.NODE_ENV,
@@ -206,6 +262,22 @@ export async function POST(request: NextRequest) {
       .map((field) => SHADOWCORE_CONFIG_FIELDS.find((spec) => spec.field === field)?.envName)
       .filter(Boolean),
   })
+  if (deleteGrantChange) {
+    await recordConfigAudit(
+      auth.owner.email,
+      deleteGrantChange === "granted" ? "learning_delete_permission_granted" : "learning_delete_permission_revoked",
+      "success",
+      {
+        permission: LEARNING_DELETE_PERMISSION,
+        change: deleteGrantChange,
+        scope: "requested_permissions",
+        source: "portal",
+        note: deleteGrantChange === "granted"
+          ? "The owner explicitly requested learning:delete. SHADOWCORE only grants it when the service key is provisioned with this permission."
+          : "learning:delete is no longer requested by this deployment.",
+      },
+    )
+  }
 
   return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
 }
@@ -223,10 +295,29 @@ export async function DELETE(request: NextRequest) {
       return fresh.response
     }
   }
+  const revokesDeletePermission = storedLearningDeletePermission(existing)
+  if (revokesDeletePermission) {
+    const fresh = requireFreshOwnerAuthorization(request, auth.owner, DELETE_PERMISSION_FRESH_AUTH_PURPOSE)
+    if (!fresh.ok) {
+      await recordConfigAudit(auth.owner.email, "learning_delete_permission_revocation_refused", "fresh_auth_required", {
+        permission: LEARNING_DELETE_PERMISSION,
+        change: "revoked",
+        scope: "portal_clear",
+      })
+      return fresh.response
+    }
+  }
   const cleared = await deletePortalShadowcoreConfig()
   if (!cleared.ok) {
     return json({ error: "The portal configuration store is unavailable.", reason: cleared.reason }, 503)
   }
   await recordConfigAudit(auth.owner.email, "configuration_cleared", "success", { scope: "portal" })
+  if (revokesDeletePermission) {
+    await recordConfigAudit(auth.owner.email, "learning_delete_permission_revoked", "success", {
+      permission: LEARNING_DELETE_PERMISSION,
+      change: "revoked",
+      scope: "portal_clear",
+    })
+  }
   return NextResponse.json(buildReport(process.env, await readPortalShadowcoreConfig()), { headers: noStore })
 }
